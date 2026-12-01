@@ -10,21 +10,43 @@ enum TechGlyph: String, CaseIterable {
 }
 
 struct TechIcon {
+    /// Generic category glyph; used when there is no brand mark.
     let glyph: TechGlyph
     /// Short display name of the technology, when one was recognized ("Redis", "Kafka").
     let label: String?
+    /// Simple Icons slug of a brand mark (filled shape), drawn instead of the glyph.
+    var brand: String? = nil
 
-    /// Stroked outline of the glyph, aspect-fit into `rect`.
-    func path(in rect: CGRect) -> CGPath { transformed(TechIcons.stroke(glyph), rect) }
+    /// Stroked outline of the glyph (or the filled brand mark), aspect-fit into `rect`.
+    @MainActor func path(in rect: CGRect) -> CGPath {
+        if let brand, let b = BrandIcons.all[brand] { return fitted(SVGPath.cached(b.path), rect) }
+        return transformed(TechIcons.stroke(glyph), rect)
+    }
 
     /// Solid accents (dots, bolts), aspect-fit into `rect`. Fill with the stroke color.
-    func fillPath(in rect: CGRect) -> CGPath? { TechIcons.fill(glyph).map { transformed($0, rect) } }
+    func fillPath(in rect: CGRect) -> CGPath? {
+        brand == nil ? TechIcons.fill(glyph).map { transformed($0, rect) } : nil
+    }
 
     /// Scene items drawing the glyph in `color`. `lineWidth` is in points at the drawn size.
-    func items(in rect: CGRect, color: NSColor, lineWidth: CGFloat = 1.4) -> [SceneItem] {
+    /// Brand marks are filled; generic glyphs are stroked.
+    @MainActor func items(in rect: CGRect, color: NSColor, lineWidth: CGFloat = 1.4) -> [SceneItem] {
+        if brand != nil, BrandIcons.all[brand!] != nil { return [.path(path(in: rect), fill: color, stroke: nil)] }
         var out: [SceneItem] = [.path(path(in: rect), fill: nil, stroke: StrokeStyle(color: color, width: lineWidth))]
         if let f = fillPath(in: rect) { out.append(.path(f, fill: color, stroke: nil)) }
         return out
+    }
+
+    /// Brand marks fill their 24 x 24 box edge to edge; shrink them a little so they carry
+    /// the same visual weight as the padded line glyphs, and center their real bounds.
+    private func fitted(_ p: CGPath, _ rect: CGRect) -> CGPath {
+        let box = p.boundingBoxOfPath
+        guard box.width > 0, box.height > 0 else { return p }
+        let side = min(rect.width, rect.height) * 0.84
+        let s = side / max(box.width, box.height)
+        var t = CGAffineTransform(translationX: rect.midX, y: rect.midY).scaledBy(x: s, y: s)
+            .translatedBy(x: -box.midX, y: -box.midY)
+        return p.copy(using: &t) ?? p
     }
 
     private func transformed(_ p: CGPath, _ rect: CGRect) -> CGPath {
@@ -41,30 +63,99 @@ enum TechIcons {
         if let colon = name.lastIndex(of: ":") { name = String(name[name.index(after: colon)...]) }
         name = name.replacingOccurrences(of: "_", with: "-")
         guard !name.isEmpty else { return nil }
-        if let g = TechGlyph(rawValue: name.replacingOccurrences(of: "-", with: "")) { return TechIcon(glyph: g, label: nil) }
+        let compact = name.replacingOccurrences(of: "-", with: "")
+        if let b = BrandIcons.all[compact] { return brandIcon(compact, b.title) }
+        if let g = TechGlyph(rawValue: compact) { return TechIcon(glyph: g, label: nil) }
+        if let hit = brandMatch(name.replacingOccurrences(of: "-", with: " ")) { return hit }
         if let g = aliases[name] { return TechIcon(glyph: g, label: nil) }
         return resolve(name.replacingOccurrences(of: "-", with: " "))
     }
 
     /// Finds a glyph for free text such as a technology ("PostgreSQL 16", "Kafka") or a label.
+    /// Brand marks win over generic glyphs.
     static func resolve(_ text: String) -> TechIcon? {
-        let t = " " + text.lowercased().map { $0.isLetter || $0.isNumber ? $0 : " " }.reduce("") { $0 + String($1) } + " "
-        let squeezed = t.replacingOccurrences(of: " ", with: "")
-        for (keys, glyph, label) in table {
-            for key in keys {
-                if key.contains(" ") {
-                    if t.contains(" " + key + " ") || squeezed.contains(key.replacingOccurrences(of: " ", with: "")) && key.count > 6 {
-                        return TechIcon(glyph: glyph, label: label)
-                    }
-                } else if t.contains(" " + key + " ") {
-                    return TechIcon(glyph: glyph, label: label)
-                } else if key.count >= 5, let r = t.range(of: " " + key), t[r.upperBound...].first.map({ $0.isNumber }) == true {
-                    return TechIcon(glyph: glyph, label: label)   // "postgres16", "redis7"
-                }
-            }
+        if let hit = brandMatch(text) { return hit }
+        let t = normalized(text)
+        for (keys, glyph, label) in table where keys.contains(where: { matches(t, $0) }) {
+            return TechIcon(glyph: glyph, label: label)
         }
         return nil
     }
+
+    private static func normalized(_ text: String) -> String {
+        " " + String(text.lowercased().map { $0.isLetter || $0.isNumber ? $0 : " " }) + " "
+    }
+
+    private static func matches(_ t: String, _ key: String) -> Bool {
+        if key.contains(" ") {
+            return t.contains(" " + key + " ")
+                || (key.count > 6 && t.replacingOccurrences(of: " ", with: "").contains(key.replacingOccurrences(of: " ", with: "")))
+        }
+        if t.contains(" " + key + " ") { return true }
+        // "postgres16", "redis7"
+        if key.count >= 5, let r = t.range(of: " " + key), t[r.upperBound...].first.map({ $0.isNumber }) == true { return true }
+        return false
+    }
+
+    private static func brandIcon(_ slug: String, _ title: String) -> TechIcon {
+        TechIcon(glyph: brandGlyph[slug] ?? .service, label: title, brand: slug)
+    }
+
+    private static func brandMatch(_ text: String) -> TechIcon? {
+        let t = normalized(text)
+        for (keys, slug) in brandTable where keys.contains(where: { matches(t, $0) }) {
+            if let b = BrandIcons.all[slug] { return brandIcon(slug, b.title) }
+        }
+        return nil
+    }
+
+    /// Keyword to Simple Icons slug. Ordered: the first match wins.
+    private static let brandTable: [([String], String)] = [
+        (["redis"], "redis"), (["kafka", "msk"], "apachekafka"), (["postgresql", "postgres", "psql"], "postgresql"),
+        (["mysql"], "mysql"), (["mariadb"], "mariadb"), (["mongodb", "mongo"], "mongodb"), (["sqlite"], "sqlite"),
+        (["cassandra"], "apachecassandra"), (["elasticsearch"], "elasticsearch"), (["opensearch"], "opensearch"),
+        (["meilisearch"], "meilisearch"), (["clickhouse"], "clickhouse"), (["cockroachdb", "cockroach"], "cockroachlabs"),
+        (["neo4j"], "neo4j"), (["influxdb", "influx"], "influxdb"), (["timescaledb", "timescale"], "timescale"),
+        (["couchbase"], "couchbase"), (["duckdb"], "duckdb"), (["snowflake"], "snowflake"), (["supabase"], "supabase"),
+        (["firebase", "firestore"], "firebase"), (["solr"], "apachesolr"),
+        (["kubernetes", "k8s", "eks", "gke", "aks", "k3s"], "kubernetes"), (["docker"], "docker"), (["podman"], "podman"),
+        (["helm"], "helm"), (["istio"], "istio"), (["argo", "argocd", "argo cd"], "argo"),
+        (["nginx"], "nginx"), (["traefik"], "traefikproxy"), (["envoy"], "envoyproxy"), (["haproxy"], "haproxy"),
+        (["caddy"], "caddy"), (["kong"], "kong"), (["cloudflare workers"], "cloudflareworkers"), (["cloudflare"], "cloudflare"),
+        (["rabbitmq", "rabbit"], "rabbitmq"), (["nats", "jetstream"], "natsdotio"), (["pulsar"], "apachepulsar"),
+        (["minio"], "minio"), (["gcp", "google cloud"], "googlecloud"), (["digitalocean"], "digitalocean"),
+        (["vercel"], "vercel"), (["netlify"], "netlify"), (["flyio", "fly io"], "flydotio"),
+        (["terraform"], "terraform"), (["pulumi"], "pulumi"), (["ansible"], "ansible"), (["consul"], "consul"),
+        (["vault"], "vault"), (["grafana"], "grafana"), (["prometheus"], "prometheus"),
+        (["victoriametrics"], "victoriametrics"), (["datadog"], "datadog"), (["new relic", "newrelic"], "newrelic"),
+        (["sentry"], "sentry"), (["opentelemetry", "otel"], "opentelemetry"), (["jaeger"], "jaeger"),
+        (["kibana"], "kibana"), (["logstash"], "logstash"), (["fluentd", "fluent bit", "fluentbit"], "fluentd"),
+        (["splunk"], "splunk"), (["elastic"], "elastic"),
+        (["airflow"], "apacheairflow"), (["spark"], "apachespark"), (["flink"], "apacheflink"), (["temporal"], "temporal"),
+        (["keycloak"], "keycloak"), (["auth0"], "auth0"), (["okta"], "okta"), (["stripe"], "stripe"),
+        (["github actions"], "githubactions"), (["github"], "github"), (["gitlab"], "gitlab"), (["jenkins"], "jenkins"),
+        (["golang", "go"], "go"), (["nodejs", "node js"], "nodedotjs"), (["python", "django", "fastapi", "flask"], "python"),
+        (["rust"], "rust"), (["swift"], "swift"), (["java", "openjdk", "jvm"], "openjdk"),
+        (["spring", "spring boot", "spring mvc"], "spring"), (["dotnet", "asp net", "net core"], "dotnet"),
+        (["php", "laravel"], "php"), (["ruby", "rails"], "ruby"), (["nextjs", "next js"], "nextdotjs"),
+        (["react"], "react"), (["vue", "vuejs"], "vuedotjs"), (["graphql"], "graphql"),
+        (["ubuntu"], "ubuntu"), (["debian"], "debian"), (["linux"], "linux"),
+    ]
+
+    /// Category of each brand, so callers can still tell what a brand node is.
+    private static let brandGlyph: [String: TechGlyph] = [
+        "redis": .cache, "apachekafka": .stream, "natsdotio": .stream, "apachepulsar": .stream, "rabbitmq": .queue,
+        "postgresql": .database, "mysql": .database, "mariadb": .database, "mongodb": .database, "sqlite": .database,
+        "apachecassandra": .database, "clickhouse": .database, "cockroachlabs": .database, "neo4j": .database,
+        "influxdb": .database, "timescale": .database, "couchbase": .database, "duckdb": .database, "snowflake": .database,
+        "supabase": .database, "firebase": .database, "elasticsearch": .search, "opensearch": .search,
+        "meilisearch": .search, "apachesolr": .search, "kubernetes": .cluster, "docker": .container, "podman": .container,
+        "nginx": .loadBalancer, "traefikproxy": .loadBalancer, "envoyproxy": .loadBalancer, "haproxy": .loadBalancer,
+        "caddy": .loadBalancer, "kong": .gateway, "cloudflare": .cdn, "minio": .storage, "vault": .secret,
+        "keycloak": .secret, "auth0": .secret, "okta": .secret, "grafana": .monitoring, "prometheus": .monitoring,
+        "datadog": .monitoring, "opentelemetry": .monitoring, "jaeger": .monitoring, "kibana": .logs, "logstash": .logs,
+        "fluentd": .logs, "splunk": .logs, "apacheairflow": .scheduler, "temporal": .scheduler,
+    ]
 
     private static let aliases: [String: TechGlyph] = [
         "compute": .pod, "k8s-pod": .pod, "vm": .server, "rack": .server, "kubernetes": .cluster, "namespace": .cluster,

@@ -198,6 +198,53 @@ final class RichTextBlockView: NSView, BlockView {
         return bodyLines[lo..<hi].joined(separator: "\n").trimmingCharacters(in: .newlines)
     }
 
+    // MARK: Terminal hooks
+
+    /// Character index under a point (in this view), or nil when outside the text.
+    func charIndex(at point: CGPoint) -> Int? {
+        guard storage.length > 0 else { return nil }
+        var fraction: CGFloat = 0
+        let glyph = layout.glyphIndex(for: point, in: container, fractionOfDistanceThroughGlyph: &fraction)
+        let line = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        guard point.y >= line.minY - 2, point.y <= line.maxY + 2 else { return nil }
+        let idx = layout.characterIndexForGlyph(at: glyph)
+        return min(storage.length, idx + (fraction > 0.5 ? 1 : 0))
+    }
+
+    func link(at point: CGPoint) -> Any? {
+        guard let i = charIndex(at: point), i < storage.length else { return nil }
+        return storage.attribute(.link, at: i, effectiveRange: nil)
+    }
+
+    /// Rects (in this view) and source lines of every markdown block in the run.
+    func blockRects() -> [(CGRect, Range<Int>)] {
+        var out: [(CGRect, Range<Int>)] = []
+        storage.enumerateAttribute(.mdBlockLines, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
+            guard let v = value as? String else { return }
+            let parts = v.split(separator: ":").compactMap { Int($0) }
+            guard parts.count == 2 else { return }
+            let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            var rect = CGRect.null
+            layout.enumerateLineFragments(forGlyphRange: glyphs) { _, used, _, _, _ in rect = rect.union(used) }
+            if !rect.isNull { out.append((rect, parts[0]..<parts[1])) }
+        }
+        return out
+    }
+
+    func substring(_ r: NSRange) -> String {
+        let ns = storage.string as NSString
+        let clamped = NSIntersectionRange(r, NSRange(location: 0, length: ns.length))
+        return ns.substring(with: clamped)
+    }
+
+    func showSelection(_ r: NSRange?, theme: ResolvedTheme) {
+        layout.removeTemporaryAttribute(.underlineColor, forCharacterRange: NSRange(location: 0, length: storage.length))
+        layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: NSRange(location: 0, length: storage.length))
+        if let r, r.length > 0 {
+            layout.addTemporaryAttribute(.backgroundColor, value: theme.accent.withAlphaComponent(0.32), forCharacterRange: r)
+        }
+    }
+
     // MARK: Find
 
     var plainText: String { storage.string }

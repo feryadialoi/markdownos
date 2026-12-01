@@ -237,6 +237,69 @@ final class DocumentController: NSViewController {
         }
     }
 
+    // MARK: Terminal hooks (document coordinates)
+
+    struct Unit {
+        let rect: CGRect
+        let markdown: String
+        let view: NSView
+    }
+
+    /// Every copyable block in reading order: each paragraph, heading, list, quote,
+    /// code block, table, diagram and so on.
+    func units() -> [Unit] {
+        var out: [Unit] = []
+        for e in docView.entries {
+            if let rich = e.view as? RichTextBlockView {
+                for (r, lines) in rich.blockRects() {
+                    out.append(Unit(rect: rich.convert(r, to: docView).insetBy(dx: -6, dy: -3), markdown: rich.markdown(for: lines), view: rich))
+                }
+            } else {
+                out.append(Unit(rect: e.view.frame, markdown: e.view.sourceText.isEmpty ? "" : e.view.sourceText, view: e.view))
+            }
+        }
+        return out.filter { !$0.markdown.isEmpty }
+    }
+
+    /// The text view (rich run or code block) and character index under a document point.
+    func textHit(_ p: CGPoint) -> (NSView, Int)? {
+        for e in docView.entries where e.view.frame.insetBy(dx: -4, dy: -4).contains(p) {
+            let local = e.view.convert(p, from: docView)
+            if let rich = e.view as? RichTextBlockView, let i = rich.charIndex(at: local) { return (rich, i) }
+            if let code = e.view as? CodeBlockView, let i = code.charIndex(at: local) { return (code, i) }
+        }
+        return nil
+    }
+
+    func link(at p: CGPoint) -> Any? {
+        for e in docView.entries where e.view.frame.contains(p) {
+            if let rich = e.view as? RichTextBlockView { return rich.link(at: e.view.convert(p, from: docView)) }
+        }
+        return nil
+    }
+
+    func diagram(at p: CGPoint) -> DiagramBlockView? {
+        docView.entries.first { $0.view.frame.contains(p) }?.view as? DiagramBlockView
+    }
+
+    func select(_ view: NSView?, _ range: NSRange?) {
+        let t = theme
+        for e in docView.entries {
+            let r = e.view === view ? range : nil
+            (e.view as? RichTextBlockView)?.showSelection(r, theme: t)
+            (e.view as? CodeBlockView)?.showSelection(r, theme: t)
+        }
+    }
+
+    func text(in view: NSView, _ range: NSRange) -> String {
+        if let rich = view as? RichTextBlockView { return rich.substring(range) }
+        if let code = view as? CodeBlockView { return code.substring(range) }
+        return ""
+    }
+
+    /// Follows a link the way the desktop does; local files go to `onOpenLocal`.
+    func followLink(_ link: Any) { follow(link) }
+
     /// Height of the actual content, for exports that should not include window padding.
     var contentHeight: CGFloat { docView.contentBottom + 36 }
 
@@ -333,7 +396,7 @@ final class DocumentController: NSViewController {
                     let v = reuse("diagram|\(lang)|\(source)") { DiagramBlockView(language: lang, source: source, markdown: markdown(lines), context: ctx) }
                     entries.append(.init(view: v, indent: indent, lines: lines))
                 case let .openapi(info, source, lines, indent):
-                    let v = reuse("openapi|\(info)|\(source)") { OpenAPIBlockView(source: source, info: info, context: ctx) }
+                    let v = reuse("openapi|\(info)|\(source)") { CardBlockView(OpenAPIBlockView(source: source, info: info, context: ctx), context: ctx) }
                     entries.append(.init(view: v, indent: indent, lines: lines))
                 case let .math(latex, lines, indent):
                     entries.append(.init(view: MathBlockView(latex: latex, markdown: markdown(lines), context: ctx), indent: indent, lines: lines))

@@ -259,6 +259,29 @@ final class CodeBlockView: NSView, BlockView {
         onHeightChange?()
     }
 
+    // MARK: Terminal hooks
+
+    func charIndex(at point: CGPoint) -> Int? {
+        guard let lm = textView.layoutManager, let tc = textView.textContainer else { return nil }
+        let p = textView.convert(point, from: self)
+        guard p.y >= -2, p.y <= textView.bounds.height + 2 else { return nil }
+        var fraction: CGFloat = 0
+        let glyph = lm.glyphIndex(for: p, in: tc, fractionOfDistanceThroughGlyph: &fraction)
+        let idx = lm.characterIndexForGlyph(at: glyph)
+        return min((textView.string as NSString).length, idx + (fraction > 0.5 ? 1 : 0))
+    }
+
+    func substring(_ r: NSRange) -> String {
+        let ns = textView.string as NSString
+        return ns.substring(with: NSIntersectionRange(r, NSRange(location: 0, length: ns.length)))
+    }
+
+    func showSelection(_ r: NSRange?, theme: ResolvedTheme) {
+        guard let lm = textView.layoutManager else { return }
+        lm.removeTemporaryAttribute(.backgroundColor, forCharacterRange: NSRange(location: 0, length: (textView.string as NSString).length))
+        if let r, r.length > 0 { lm.addTemporaryAttribute(.backgroundColor, value: theme.accent.withAlphaComponent(0.32), forCharacterRange: r) }
+    }
+
     // MARK: Find
 
     func highlight(_ ranges: [NSRange], current: NSRange?, theme: ResolvedTheme) {

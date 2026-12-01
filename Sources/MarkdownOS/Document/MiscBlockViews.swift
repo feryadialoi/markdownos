@@ -107,3 +107,41 @@ final class FrontMatterView: NSView, BlockView {
         return y - rowGap + pad - 2
     }
 }
+
+/// Wraps a block in a bordered card (same border and radius as diagrams), so a block
+/// with no edges of its own, like an embedded OpenAPI spec, shows where it starts and ends.
+@MainActor
+final class CardBlockView: NSView, BlockView {
+    let child: NSView & BlockView
+    private let inset: CGFloat = 18
+    var onHeightChange: (() -> Void)? {
+        didSet { child.onHeightChange = onHeightChange }
+    }
+    var sourceText: String { child.sourceText }
+
+    init(_ child: NSView & BlockView, context: BlockContext) {
+        self.child = child
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 12
+        layer?.borderWidth = 1
+        addSubview(child)
+        apply(context)
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override var isFlipped: Bool { true }
+
+    func apply(_ context: BlockContext) {
+        layer?.borderColor = context.theme.border.cgColor
+        layer?.backgroundColor = context.theme.background.cgColor
+        child.apply(context)
+    }
+
+    func height(forWidth width: CGFloat) -> CGFloat {
+        let h = child.height(forWidth: width - inset * 2)
+        child.frame = CGRect(x: inset, y: inset, width: width - inset * 2, height: h)
+        return h + inset * 2
+    }
+}

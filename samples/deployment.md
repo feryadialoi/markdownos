@@ -1,9 +1,10 @@
 # Deployment diagrams
 
 MarkdownOS draws deployment and architecture diagrams natively, with built-in node glyphs.
-Technology names such as Redis, Kafka, PostgreSQL or Kubernetes pick a matching glyph
-automatically, and `$sprite="name"` picks one explicitly. The glyphs are generic category
-icons, so they follow the theme like the rest of the diagram.
+Technology names such as Redis, Kafka, PostgreSQL or Kubernetes pick that product's mark
+automatically, and `$sprite="name"` picks one explicitly. Anything else falls back to a
+generic category glyph (database, queue, pod, bucket). Marks and glyphs are drawn in the
+theme's colors, so they follow the theme like the rest of the diagram.
 
 ## C4 deployment
 
@@ -108,4 +109,38 @@ architecture-beta
   server:T -- B:hub
   hub:R -- L:vault
   gateway:B --> T:hub
+```
+
+## Brand marks
+
+Recognized products draw their own mark, in the theme's color.
+
+```mermaid
+architecture-beta
+  group k8s(kubernetes)[Kubernetes]
+  group data(database)[Data]
+  group obs(monitoring)[Observability]
+
+  service ingress(nginx)[Ingress] in k8s
+  service api(go)[Order API] in k8s
+  service rabbit(rabbitmq)[RabbitMQ] in k8s
+  service worker(python)[Worker] in k8s
+  service redis(redis)[Redis] in data
+  service pg(postgresql)[PostgreSQL] in data
+  service kafka(kafka)[Kafka] in data
+  service mongo(mongodb)[MongoDB] in data
+  service es(elasticsearch)[Elasticsearch] in data
+  service grafana(grafana)[Grafana] in obs
+  service prom(prometheus)[Prometheus] in obs
+
+  ingress:R --> L:api
+  api:R --> L:redis
+  redis:R -- L:pg
+  api:B --> T:worker
+  rabbit:R --> L:worker
+  worker:R --> L:kafka
+  kafka:R --> L:mongo
+  kafka:B --> T:es
+  worker:B -[metrics]- T:prom
+  grafana:R --> L:prom
 ```

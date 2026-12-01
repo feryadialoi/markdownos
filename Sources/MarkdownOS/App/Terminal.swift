@@ -82,9 +82,17 @@ nonisolated(unsafe) private var terminalResized: sig_atomic_t = 0
 
 @MainActor
 final class TerminalViewer {
-    private enum Mode { case document, outline(Int), search(String) }
+    private enum Mode { case document, outline(Int), search(String), diagram }
 
-    private let path: String
+    /// Full-screen diagram view: the vector scene redrawn at any zoom.
+    private struct DiagramView {
+        var scene: Scene
+        var source: String
+        var scale: CGFloat = 1
+        var origin = CGPoint.zero   // scene point shown at the viewport's top-left
+    }
+
+    private var path: String
     private let controller = DocumentController()
     private var theme: Theme
     private var dark: Bool
@@ -101,6 +109,13 @@ final class TerminalViewer {
     private var message: String?
     private var original = termios()
 
+    private var units: [DocumentController.Unit] = []
+    private var focus: Int?
+    private var selection: (view: NSView, range: NSRange)?
+    private var drag: (start: CGPoint, cell: CGPoint, hit: (NSView, Int)?, moved: Bool)?
+    private var diagramView: DiagramView?
+    private var history: [(String, CGFloat)] = []
+
     init(path: String, theme: Theme, dark: Bool, fullWidth: Bool, source: Bool) {
         self.path = path
         self.theme = theme
@@ -108,6 +123,7 @@ final class TerminalViewer {
         controller.themeOverride = theme
         controller.fullWidthOverride = fullWidth
         controller.showSource = source
+        controller.onOpenLocal = { [weak self] url, anchor in self?.openLocal(url, anchor: anchor) }
     }
 
     // MARK: Geometry
@@ -124,11 +140,17 @@ final class TerminalViewer {
     }
 
     private var cellHeightPt: CGFloat { pixels.height / max(cells.height, 1) / 2 }
+    private var cellWidthPt: CGFloat { pixels.width / max(cells.width, 1) / 2 }
     private var viewportRows: Int { max(1, Int(cells.height) - 1) }
     /// Visible document area in points (the bitmap is 2x, one pixel per terminal pixel).
     private var viewport: CGSize { CGSize(width: pixels.width / 2, height: CGFloat(viewportRows) * cellHeightPt) }
     private var docHeight: CGFloat { max(controller.contentHeight, viewport.height) }
     private var maxScroll: CGFloat { max(0, docHeight - viewport.height) }
+
+    /// A terminal cell (1-based) to a point in the viewport, in points.
+    private func viewportPoint(col: Int, row: Int) -> CGPoint {
+        CGPoint(x: (CGFloat(col) - 0.5) * cellWidthPt, y: (CGFloat(row) - 0.5) * cellHeightPt)
+    }
 
     // MARK: Lifecycle
 
@@ -154,6 +176,8 @@ final class TerminalViewer {
                     pixels = s.pixels
                     out("\u{1B}[2J")
                     layoutController()
+                    refreshUnits()
+                    if diagramView != nil { fitDiagram() }
                     needsDraw = true
                 }
             }
@@ -165,7 +189,7 @@ final class TerminalViewer {
 
             var fds = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
             guard poll(&fds, 1, 120) > 0 else { continue }
-            var chunk = [UInt8](repeating: 0, count: 256)
+            var chunk = [UInt8](repeating: 0, count: 512)
             let n = read(STDIN_FILENO, &chunk, chunk.count)
             if n <= 0 { continue }
             buffer += chunk[0..<n]
@@ -183,19 +207,55 @@ final class TerminalViewer {
         scrollY = min(scrollY, maxScroll)
     }
 
+    @discardableResult
     private func load() -> Bool {
         guard let data = FileManager.default.contents(atPath: path) else { return false }
         modified = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
         controller.show(text: String(decoding: data, as: UTF8.self), fileURL: URL(fileURLWithPath: path).standardizedFileURL)
         controller.view.layoutSubtreeIfNeeded()
         scrollY = min(scrollY, maxScroll)
+        selection = nil
+        refreshUnits()
         needsDraw = true
         return true
     }
 
+    private func refreshUnits() {
+        units = controller.units()
+        if let f = focus, f >= units.count { focus = units.isEmpty ? nil : units.count - 1 }
+    }
+
     private func reloadIfChanged() {
         let m = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
-        if m != modified { _ = load(); refreshSearch() }
+        if m != modified { load(); refreshSearch() }
+    }
+
+    private func openLocal(_ url: URL, anchor: String?) {
+        let target = url.standardizedFileURL.path
+        guard FileManager.default.fileExists(atPath: target) else { message = "not found: \(url.lastPathComponent) "; return }
+        guard FileNode.isViewable(url) else { NSWorkspace.shared.open(url); return }
+        history.append((path, scrollY))
+        path = target
+        scrollY = 0
+        focus = nil
+        query = ""
+        matches = []
+        load()
+        if let anchor, let y = controller.headingY(MarkdownRenderer.slug(anchor)) ?? controller.headingY(anchor) {
+            scrollY = max(0, min(y - cellHeightPt, maxScroll))
+        }
+        out("\u{1B}[2J")
+        needsDraw = true
+    }
+
+    private func goBack() {
+        guard let (p, y) = history.popLast() else { message = "no history "; return }
+        path = p
+        focus = nil
+        load()
+        scrollY = min(y, maxScroll)
+        out("\u{1B}[2J")
+        needsDraw = true
     }
 
     private func enterTerminal() {
@@ -204,16 +264,25 @@ final class TerminalViewer {
         raw.c_lflag &= ~tcflag_t(ECHO | ICANON | ISIG | IEXTEN)
         raw.c_iflag &= ~tcflag_t(IXON | ICRNL)
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw)
-        // Alternate screen, hidden cursor, SGR mouse reporting for the wheel.
-        out("\u{1B}[?1049h\u{1B}[?25l\u{1B}[?1000h\u{1B}[?1006h\u{1B}[2J")
+        // Alternate screen, hidden cursor, SGR mouse with button-motion tracking (for drags).
+        out("\u{1B}[?1049h\u{1B}[?25l\u{1B}[?1002h\u{1B}[?1006h\u{1B}[2J")
     }
 
     private func leaveTerminal() {
-        out(Kitty.deleteAll + "\u{1B}[?1006l\u{1B}[?1000l\u{1B}[?25h\u{1B}[?1049l")
+        out(Kitty.deleteAll + "\u{1B}[?1006l\u{1B}[?1002l\u{1B}[?25h\u{1B}[?1049l")
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &original)
     }
 
     private func out(_ s: String) { FileHandle.standardOutput.write(s.data(using: .utf8)!) }
+
+    /// Copies to the system clipboard, and through OSC 52 so it also works over SSH.
+    private func copy(_ text: String, what: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        out("\u{1B}]52;c;\(Data(text.utf8).base64EncodedString())\u{7}")
+        message = "copied \(what) "
+        needsDraw = true
+    }
 
     // MARK: Drawing
 
@@ -221,26 +290,65 @@ final class TerminalViewer {
         switch mode {
         case .document, .search: drawDocument()
         case .outline(let selected): drawOutline(selected)
+        case .diagram: drawDiagram()
         }
         drawStatus()
     }
 
-    private func drawDocument() {
-        scrollY = max(0, min(scrollY, maxScroll))
-        let area = CGRect(x: 0, y: scrollY, width: viewport.width, height: viewport.height)
-        let doc = controller.documentView
-        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(area.width * 2), pixelsHigh: Int(area.height * 2),
-                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-                                         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return }
-        rep.size = area.size
-        doc.cacheDisplay(in: area, to: rep)
+    private func bitmap(_ size: CGSize) -> NSBitmapImageRep? {
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2),
+                                   bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                   colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+        rep?.size = size
+        return rep
+    }
+
+    private func send(_ rep: NSBitmapImageRep) {
         guard let png = rep.representation(using: .png, properties: [:]) else { return }
-        // Draw the new frame, then remove the old one, so scrolling never flashes empty.
+        // Draw the new frame, then remove the old one, so redraws never flash empty.
         let old = imageID
         imageID = imageID == 1 ? 2 : 1
         out("\u{1B}[H")
         FileHandle.standardOutput.write(Kitty.image(png, id: imageID, columns: Int(cells.width), rows: viewportRows, cursorStays: true))
         out(Kitty.delete(id: old))
+    }
+
+    private func drawDocument() {
+        scrollY = max(0, min(scrollY, maxScroll))
+        let area = CGRect(x: 0, y: scrollY, width: viewport.width, height: viewport.height)
+        guard let rep = bitmap(area.size) else { return }
+        controller.documentView.cacheDisplay(in: area, to: rep)
+        if let f = focus, let unit = units[safe: f] {
+            // Focus ring drawn over the frame (bitmap coordinates are y-up).
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            let r = unit.rect.insetBy(dx: -4, dy: -3)
+            let local = CGRect(x: r.minX, y: area.height - (r.maxY - scrollY), width: r.width, height: r.height)
+            let path = NSBezierPath(roundedRect: local, xRadius: 8, yRadius: 8)
+            resolved.accent.withAlphaComponent(0.07).setFill()
+            path.fill()
+            resolved.accent.setStroke()
+            path.lineWidth = 1.5
+            path.stroke()
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        send(rep)
+    }
+
+    private func drawDiagram() {
+        guard let d = diagramView, let rep = bitmap(viewport) else { return }
+        NSGraphicsContext.saveGraphicsState()
+        let gc = NSGraphicsContext(bitmapImageRep: rep)!
+        NSGraphicsContext.current = gc
+        let ctx = gc.cgContext
+        ctx.setFillColor(resolved.background.cgColor)
+        ctx.fill(CGRect(origin: .zero, size: viewport))
+        ctx.translateBy(x: 0, y: viewport.height)
+        ctx.scaleBy(x: d.scale, y: -d.scale)
+        ctx.translateBy(x: -d.origin.x, y: -d.origin.y)
+        SceneRenderer.draw(d.scene, in: ctx)
+        NSGraphicsContext.restoreGraphicsState()
+        send(rep)
     }
 
     private func drawOutline(_ selected: Int) {
@@ -278,14 +386,21 @@ final class TerminalViewer {
         case .document:
             let view = controller.showSource ? "Source" : "Preview"
             let found = query.isEmpty ? "" : (matches.isEmpty ? "  no match: \(query)" : "  \(matchIndex + 1)/\(matches.count): \(query)")
-            left = " \(name)  \(percent)%  \(view)\(found)"
-            right = message ?? "j/k scroll  space page  o outline  / find  s source  w width  t theme  m mode  q quit "
+            let focused = focus.map { "  block \($0 + 1)/\(units.count)" } ?? ""
+            left = " \(name)  \(percent)%  \(view)\(focused)\(found)"
+            right = message ?? (focus != nil
+                ? "y copy  enter open  [ ] blocks  esc clear "
+                : "j/k scroll  [ ] blocks  drag select  click open  z zoom  o outline  / find  s source  t theme  q quit ")
         case .outline:
             left = " \(name)  Outline"
             right = "j/k move  enter jump  esc back "
         case .search(let text):
             left = " /\(text)▏"
             right = "enter find  esc cancel "
+        case .diagram:
+            let zoom = Int(((diagramView?.scale ?? 1) * 100).rounded())
+            left = " \(name)  Diagram  \(zoom)%"
+            right = message ?? "+/- or wheel zoom  drag or hjkl pan  0 fit  y source  c image  esc back "
         }
         let width = Int(cells.width)
         if left.count + right.count > width { right = "" }
@@ -310,8 +425,10 @@ final class TerminalViewer {
     // MARK: Input
 
     enum Key: Equatable {
-        case char(Character), up, down, pageUp, pageDown, home, end, enter, escape, backspace, tab
-        case wheelUp, wheelDown, ctrl(Character), ignored
+        case char(Character), up, down, left, right, pageUp, pageDown, home, end, enter, escape, backspace, tab
+        case wheelUp(Int, Int), wheelDown(Int, Int), ctrl(Character), ignored
+        /// Left button: press, drag motion, release, at a 1-based cell.
+        case press(Int, Int), motion(Int, Int), release(Int, Int)
     }
 
     /// Parses one key from the front of the buffer; nil when a sequence is incomplete.
@@ -321,15 +438,25 @@ final class TerminalViewer {
             if b.count == 1 { return (.escape, 1) }
             guard b[1] == 91 || b[1] == 79 else { return (.escape, 1) }
             guard b.count >= 3 else { return nil }
-            if b[2] == 60 { // SGR mouse: ESC [ < btn ; x ; y M|m
+            if b[2] == 60 { // SGR mouse: ESC [ < btn ; col ; row M|m
                 guard let end = b.firstIndex(where: { $0 == 77 || $0 == 109 }) else { return nil }
-                let body = String(decoding: b[3..<end], as: UTF8.self).split(separator: ";")
-                let button = Int(body.first ?? "") ?? 0
-                return (button == 64 ? .wheelUp : button == 65 ? .wheelDown : .ignored, end + 1)
+                let parts = String(decoding: b[3..<end], as: UTF8.self).split(separator: ";").compactMap { Int($0) }
+                guard parts.count == 3 else { return (.ignored, end + 1) }
+                let (button, col, row) = (parts[0], parts[1], parts[2])
+                let released = b[end] == 109
+                switch button {
+                case 64: return (.wheelUp(col, row), end + 1)
+                case 65: return (.wheelDown(col, row), end + 1)
+                case 0: return (released ? .release(col, row) : .press(col, row), end + 1)
+                case 32: return (.motion(col, row), end + 1)
+                default: return (released && button & 3 == 0 ? .release(col, row) : .ignored, end + 1)
+                }
             }
             switch b[2] {
             case 65: return (.up, 3)
             case 66: return (.down, 3)
+            case 67: return (.right, 3)
+            case 68: return (.left, 3)
             case 72: return (.home, 3)
             case 70: return (.end, 3)
             default: break
@@ -349,7 +476,6 @@ final class TerminalViewer {
         case 1...26: return (.ctrl(Character(UnicodeScalar(first + 96))), 1)
         default: break
         }
-        // UTF-8 character
         let len = first < 0x80 ? 1 : first < 0xE0 ? 2 : first < 0xF0 ? 3 : 4
         guard b.count >= len else { return nil }
         let s = String(decoding: b[0..<len], as: UTF8.self)
@@ -362,6 +488,7 @@ final class TerminalViewer {
         case .document: return handleDocument(key)
         case .outline(let selected): handleOutline(key, selected); return true
         case .search(let text): handleSearch(key, text); return true
+        case .diagram: handleDiagram(key); return true
         }
     }
 
@@ -370,19 +497,70 @@ final class TerminalViewer {
         if target != scrollY { scrollY = target; needsDraw = true }
     }
 
+    private func docPoint(col: Int, row: Int) -> CGPoint {
+        let p = viewportPoint(col: col, row: row)
+        return CGPoint(x: p.x, y: p.y + scrollY)
+    }
+
+    private func setFocus(_ i: Int?) {
+        clearSelection()
+        focus = i
+        if let i, let u = units[safe: i] {
+            if u.rect.minY < scrollY + cellHeightPt { scrollY = max(0, u.rect.minY - cellHeightPt * 2) }
+            else if u.rect.maxY > scrollY + viewport.height - cellHeightPt {
+                scrollY = min(maxScroll, max(u.rect.minY - cellHeightPt * 2, u.rect.maxY - viewport.height + cellHeightPt * 2))
+            }
+        }
+        needsDraw = true
+    }
+
+    private func clearSelection() {
+        guard selection != nil else { return }
+        selection = nil
+        controller.select(nil, nil)
+        refreshSearch()
+        needsDraw = true
+    }
+
     private func handleDocument(_ key: Key) -> Bool {
         let line = cellHeightPt * 3
         let page = viewport.height - cellHeightPt * 2
         switch key {
         case .char("q"), .ctrl("c"): return false
-        case .char("j"), .down, .wheelDown: scroll(by: line)
-        case .char("k"), .up, .wheelUp: scroll(by: -line)
+        case .char("j"), .down: scroll(by: line)
+        case .char("k"), .up: scroll(by: -line)
+        case .wheelDown: scroll(by: line)
+        case .wheelUp: scroll(by: -line)
         case .char(" "), .char("f"), .pageDown, .ctrl("f"): scroll(by: page)
         case .char("b"), .pageUp, .ctrl("b"): scroll(by: -page)
         case .char("d"), .ctrl("d"): scroll(by: page / 2)
         case .char("u"), .ctrl("u"): scroll(by: -page / 2)
         case .char("g"), .home: scroll(by: -scrollY)
         case .char("G"), .end: scroll(by: maxScroll - scrollY)
+
+        // Blocks
+        case .char("]"), .char("J"):
+            let next = focus.map { $0 + 1 } ?? (units.firstIndex { $0.rect.maxY > scrollY } ?? 0)
+            setFocus(min(next, max(0, units.count - 1)))
+        case .char("["), .char("K"):
+            let prev = focus.map { $0 - 1 } ?? (units.lastIndex { $0.rect.minY < scrollY + viewport.height } ?? 0)
+            setFocus(max(0, prev))
+        case .char("y"):
+            if let s = selection {
+                let text = controller.text(in: s.view, s.range)
+                copy(text, what: "\(text.count) characters")
+            } else if let f = focus, let u = units[safe: f] {
+                copy(u.markdown, what: "block as Markdown")
+            } else {
+                message = "focus a block ([ or ]) or drag to select first "
+            }
+        case .char("Y"):
+            if let text = String(data: FileManager.default.contents(atPath: path) ?? Data(), encoding: .utf8) {
+                copy(text, what: "whole document")
+            }
+        case .enter, .char("z"):
+            if let f = focus, let diagram = units[safe: f]?.view as? DiagramBlockView { openDiagram(diagram) }
+            else if case .char("z") = key, let d = firstVisibleDiagram() { openDiagram(d) }
         case .char("o"), .tab:
             let items = controller.outlineItems
             let current = items.lastIndex { (controller.headingY($0.id) ?? 0) <= scrollY + 4 } ?? 0
@@ -395,9 +573,7 @@ final class TerminalViewer {
         case .char("N"): jumpMatch(-1)
         case .char("s"):
             controller.showSource.toggle()
-            refreshSearch()
-            scrollY = min(scrollY, maxScroll)
-            needsDraw = true
+            afterRebuild()
         case .char("w"):
             controller.fullWidthOverride = !(controller.fullWidthOverride ?? true)
             rebuild(message: controller.fullWidthOverride == true ? "full width" : "centered")
@@ -412,25 +588,163 @@ final class TerminalViewer {
             controller.view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
             rebuild(message: dark ? "dark" : "light")
         case .char("r"), .ctrl("l"):
-            _ = load()
+            load()
             refreshSearch()
             out("\u{1B}[2J")
             needsDraw = true
+        case .backspace, .char("H"):
+            goBack()
         case .escape:
-            if !query.isEmpty { query = ""; matches = []; controller.highlightMatches("", currentY: nil); needsDraw = true }
+            if selection != nil { clearSelection() }
+            else if focus != nil { focus = nil; needsDraw = true }
+            else if !query.isEmpty { query = ""; matches = []; controller.highlightMatches("", currentY: nil); needsDraw = true }
+
+        // Mouse
+        case .press(let col, let row):
+            let p = docPoint(col: col, row: row)
+            drag = (p, CGPoint(x: col, y: row), controller.textHit(p), false)
+        case .motion(let col, let row):
+            guard var d = drag else { break }
+            if !d.moved && abs(CGFloat(col) - d.cell.x) + abs(CGFloat(row) - d.cell.y) < 1 { break }
+            d.moved = true
+            drag = d
+            // Auto-scroll when dragging past the top or bottom edge.
+            if row >= viewportRows { scroll(by: cellHeightPt * 2) } else if row <= 1 { scroll(by: -cellHeightPt * 2) }
+            if let (view, start) = d.hit, let (v2, end) = controller.textHit(docPoint(col: col, row: row)), v2 === view {
+                let r = NSRange(location: min(start, end), length: abs(end - start))
+                selection = (view, r)
+                controller.select(view, r)
+                focus = nil
+                needsDraw = true
+            }
+        case .release(let col, let row):
+            guard let d = drag else { break }
+            drag = nil
+            if d.moved {
+                if let s = selection, s.range.length > 0 {
+                    copy(controller.text(in: s.view, s.range), what: "\(s.range.length) characters")
+                }
+                break
+            }
+            clearSelection()
+            let p = docPoint(col: col, row: row)
+            if let link = controller.link(at: p) {
+                controller.followLink(link)
+                needsDraw = true
+            } else if let diagram = controller.diagram(at: p) {
+                openDiagram(diagram)
+            } else if let i = units.firstIndex(where: { $0.rect.contains(p) }) {
+                setFocus(i == focus ? nil : i)
+            } else {
+                focus = nil
+                needsDraw = true
+            }
         default: break
         }
         return true
     }
 
-    private func rebuild(message: String) {
-        controller.reapplyTheme()
+    private func firstVisibleDiagram() -> DiagramBlockView? {
+        units.first { $0.view is DiagramBlockView && $0.rect.maxY > scrollY && $0.rect.minY < scrollY + viewport.height }?.view as? DiagramBlockView
+    }
+
+    private func afterRebuild() {
         controller.view.layoutSubtreeIfNeeded()
+        refreshUnits()
         refreshSearch()
         scrollY = min(scrollY, maxScroll)
-        self.message = message + " "
         needsDraw = true
     }
+
+    private func rebuild(message: String) {
+        controller.reapplyTheme()
+        afterRebuild()
+        self.message = message + " "
+    }
+
+    // MARK: Diagram mode
+
+    private func openDiagram(_ block: DiagramBlockView) {
+        guard let scene = block.scene else { message = "this diagram has an error; see its code "; needsDraw = true; return }
+        diagramView = DiagramView(scene: scene, source: block.source)
+        fitDiagram()
+        mode = .diagram
+        out("\u{1B}[2J")
+        needsDraw = true
+    }
+
+    private func fitDiagram() {
+        guard var d = diagramView else { return }
+        let pad: CGFloat = 24
+        d.scale = max(0.05, min((viewport.width - pad * 2) / max(d.scene.size.width, 1), (viewport.height - pad * 2) / max(d.scene.size.height, 1), 4))
+        d.origin = CGPoint(x: d.scene.size.width / 2 - viewport.width / 2 / d.scale,
+                           y: d.scene.size.height / 2 - viewport.height / 2 / d.scale)
+        diagramView = d
+    }
+
+    /// Zooms keeping the scene point under `anchor` (viewport points) still.
+    private func zoom(_ factor: CGFloat, at anchor: CGPoint? = nil) {
+        guard var d = diagramView else { return }
+        let a = anchor ?? CGPoint(x: viewport.width / 2, y: viewport.height / 2)
+        let scenePoint = CGPoint(x: d.origin.x + a.x / d.scale, y: d.origin.y + a.y / d.scale)
+        d.scale = max(0.05, min(d.scale * factor, 16))
+        d.origin = CGPoint(x: scenePoint.x - a.x / d.scale, y: scenePoint.y - a.y / d.scale)
+        diagramView = d
+        needsDraw = true
+    }
+
+    private func pan(dx: CGFloat, dy: CGFloat) {
+        guard var d = diagramView else { return }
+        d.origin.x += dx / d.scale
+        d.origin.y += dy / d.scale
+        diagramView = d
+        needsDraw = true
+    }
+
+    private func handleDiagram(_ key: Key) {
+        let step = min(viewport.width, viewport.height) * 0.12
+        switch key {
+        case .char("+"), .char("="): zoom(1.25)
+        case .char("-"), .char("_"): zoom(0.8)
+        case .char("0"): fitDiagram(); needsDraw = true
+        case .wheelUp(let c, let r): zoom(1.15, at: viewportPoint(col: c, row: r))
+        case .wheelDown(let c, let r): zoom(1 / 1.15, at: viewportPoint(col: c, row: r))
+        case .char("h"), .left: pan(dx: -step, dy: 0)
+        case .char("l"), .right: pan(dx: step, dy: 0)
+        case .char("k"), .up: pan(dx: 0, dy: -step)
+        case .char("j"), .down: pan(dx: 0, dy: step)
+        case .press(let c, let r):
+            drag = (viewportPoint(col: c, row: r), CGPoint(x: c, y: r), nil, false)
+        case .motion(let c, let r):
+            guard var d = drag else { break }
+            let p = viewportPoint(col: c, row: r)
+            pan(dx: d.start.x - p.x, dy: d.start.y - p.y)
+            d.start = p
+            d.moved = true
+            drag = d
+        case .release:
+            drag = nil
+        case .char("y"):
+            if let d = diagramView { copy(d.source, what: "diagram source") }
+        case .char("c"):
+            if let d = diagramView, let png = SceneRenderer.png(d.scene, scale: 2) {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setData(png, forType: .png)
+                if let pdf = SceneRenderer.pdf(d.scene) { NSPasteboard.general.setData(pdf, forType: .pdf) }
+                message = "copied diagram image "
+                needsDraw = true
+            }
+        case .escape, .char("q"), .backspace:
+            mode = .document
+            diagramView = nil
+            drag = nil
+            out("\u{1B}[2J")
+            needsDraw = true
+        default: break
+        }
+    }
+
+    // MARK: Outline and search
 
     private func handleOutline(_ key: Key, _ selected: Int) {
         let count = controller.outlineItems.count

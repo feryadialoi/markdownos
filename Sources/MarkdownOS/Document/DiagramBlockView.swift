@@ -174,7 +174,7 @@ final class DiagramBlockView: NSView, BlockView {
     let language: String
     let source: String
     private var context: BlockContext
-    private var scene: Scene?
+    private(set) var scene: Scene?
     private var errorView: NSView?
     private let scroll = DiagramScrollView()
     private var sceneView: SceneView?
