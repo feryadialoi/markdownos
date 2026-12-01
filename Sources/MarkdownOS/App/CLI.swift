@@ -7,7 +7,9 @@ import AppKit
 @MainActor
 enum CLI {
     static func handle(_ args: [String]) -> Int32? {
-        guard args.count >= 2 else { return nil }
+        guard args.count >= 2, args[1].hasPrefix("--render") || args[1] == "--kitty" || args[1] == "--term" else { return nil }
+        // Command-line modes never show a Dock icon or take focus.
+        NSApplication.shared.setActivationPolicy(.prohibited)
         switch args[1] {
         case "--render-diagram": return renderDiagram(Array(args.dropFirst(2)))
         case "--render-openapi": return OpenAPIPreview.run(Array(args.dropFirst(2)))
@@ -39,6 +41,9 @@ enum CLI {
         controller.view.frame = CGRect(x: 0, y: 0, width: width, height: 900)
         controller.view.layoutSubtreeIfNeeded()
         controller.show(text: text, fileURL: URL(fileURLWithPath: path).standardizedFileURL)
+        controller.view.layoutSubtreeIfNeeded()
+        // Make the whole document "visible" so lazily drawn views (table rows) exist.
+        controller.view.frame.size.height = max(900, controller.contentHeight)
         controller.view.layoutSubtreeIfNeeded()
         let doc = controller.documentView
         let area = CGRect(x: 0, y: 0, width: doc.bounds.width, height: min(doc.bounds.height, controller.contentHeight))

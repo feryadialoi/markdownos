@@ -228,6 +228,14 @@ final class TableBlockView: NSView, BlockView, NSTableViewDataSource, NSTableVie
         return out.joined(separator: "\n")
     }
 
+    /// Forces every row view to exist, for drawing offscreen.
+    func prepareForCapture() {
+        table.layoutSubtreeIfNeeded()
+        for r in 0..<rows.count {
+            for c in 0..<table.numberOfColumns { _ = table.view(atColumn: c, row: r, makeIfNecessary: true) }
+        }
+    }
+
     /// Y offsets (in this view) of rows containing `needle`, header included.
     func matchOffsets(_ needle: String) -> [CGFloat] {
         guard !needle.isEmpty else { return [] }

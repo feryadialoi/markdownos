@@ -265,11 +265,11 @@ final class TerminalViewer {
         raw.c_iflag &= ~tcflag_t(IXON | ICRNL)
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw)
         // Alternate screen, hidden cursor, SGR mouse with button-motion tracking (for drags).
-        out("\u{1B}[?1049h\u{1B}[?25l\u{1B}[?1002h\u{1B}[?1006h\u{1B}[2J")
+        out("\u{1B}[?1049h\u{1B}[?25l\u{1B}[?7l\u{1B}[?1002h\u{1B}[?1006h\u{1B}[2J")
     }
 
     private func leaveTerminal() {
-        out(Kitty.deleteAll + "\u{1B}[?1006l\u{1B}[?1002l\u{1B}[?25h\u{1B}[?1049l")
+        out(Kitty.deleteAll + "\u{1B}[?1006l\u{1B}[?1002l\u{1B}[?7h\u{1B}[?25h\u{1B}[?1049l")
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &original)
     }
 
@@ -305,6 +305,10 @@ final class TerminalViewer {
 
     private func send(_ rep: NSBitmapImageRep) {
         guard let png = rep.representation(using: .png, properties: [:]) else { return }
+        // MDOS_FRAME_DUMP=/path.png saves each frame, for debugging without a screen.
+        if let dump = ProcessInfo.processInfo.environment["MDOS_FRAME_DUMP"] {
+            try? png.write(to: URL(fileURLWithPath: dump))
+        }
         // Draw the new frame, then remove the old one, so redraws never flash empty.
         let old = imageID
         imageID = imageID == 1 ? 2 : 1
@@ -317,6 +321,7 @@ final class TerminalViewer {
         scrollY = max(0, min(scrollY, maxScroll))
         let area = CGRect(x: 0, y: scrollY, width: viewport.width, height: viewport.height)
         guard let rep = bitmap(area.size) else { return }
+        controller.prepareCapture(area)
         controller.documentView.cacheDisplay(in: area, to: rep)
         if let f = focus, let unit = units[safe: f] {
             // Focus ring drawn over the frame (bitmap coordinates are y-up).
@@ -402,7 +407,8 @@ final class TerminalViewer {
             left = " \(name)  Diagram  \(zoom)%"
             right = message ?? "+/- or wheel zoom  drag or hjkl pan  0 fit  y source  c image  esc back "
         }
-        let width = Int(cells.width)
+        // One cell short of the edge: writing the last cell can make a terminal scroll.
+        let width = Int(cells.width) - 1
         if left.count + right.count > width { right = "" }
         if left.count > width { left = String(left.prefix(width)) }
         let gap = String(repeating: " ", count: max(0, width - left.count - right.count))

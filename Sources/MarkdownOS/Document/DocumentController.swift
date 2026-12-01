@@ -300,6 +300,17 @@ final class DocumentController: NSViewController {
     /// Follows a link the way the desktop does; local files go to `onOpenLocal`.
     func followLink(_ link: Any) { follow(link) }
 
+    /// Scrolls the hidden view to `rect` before a headless capture, so views that only
+    /// build what is on screen (table rows) exist for that area.
+    func prepareCapture(_ rect: CGRect) {
+        scroll.contentView.scroll(to: CGPoint(x: 0, y: rect.minY - scroll.contentInsets.top))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        for e in docView.entries where e.view.frame.intersects(rect) {
+            e.view.layoutSubtreeIfNeeded()
+            if let table = e.view as? TableBlockView { table.prepareForCapture() }
+        }
+    }
+
     /// Height of the actual content, for exports that should not include window padding.
     var contentHeight: CGFloat { docView.contentBottom + 36 }
 
