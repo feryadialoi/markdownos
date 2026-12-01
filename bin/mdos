@@ -1,0 +1,18 @@
+#!/bin/sh
+# Opens files or folders in MarkdownOS. With no arguments, opens the current folder.
+#   mdos README.md        mdos docs/        mdos api.yaml
+#   mdos --term README.md [--theme ocean] [--dark|--light]
+#       renders the document inside the terminal (kitty graphics protocol)
+set -eu
+if [ "${1:-}" = "--term" ] || [ "${1:-}" = "-t" ]; then
+  shift
+  for app in "$HOME/Applications/MarkdownOS.app" "/Applications/MarkdownOS.app"; do
+    if [ -x "$app/Contents/MacOS/MarkdownOS" ]; then
+      exec "$app/Contents/MacOS/MarkdownOS" --kitty "$@"
+    fi
+  done
+  echo "mdos: MarkdownOS.app not found in ~/Applications or /Applications" >&2
+  exit 1
+fi
+[ $# -eq 0 ] && set -- .
+exec open -b dev.markdownos.app "$@"

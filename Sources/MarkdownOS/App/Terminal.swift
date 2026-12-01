@@ -1,0 +1,493 @@
+import AppKit
+import Darwin
+
+/// Terminal mode: an interactive full-screen viewer drawn with the kitty graphics protocol
+/// (kitty, Ghostty, WezTerm, Konsole, Rex). It renders only the visible part of the
+/// document with the same native views as the desktop app and redraws as you scroll.
+///
+///   MarkdownOS --kitty <file> [--theme id] [--dark|--light] [--centered] [--source] [--print]
+///
+/// `--print` (or a non-terminal stdout) writes the whole document once instead.
+@MainActor
+enum Terminal {
+    static func run(_ args: [String]) -> Int32 {
+        guard let input = args.first(where: { !$0.hasPrefix("--") && !isOptionValue($0, in: args) }) else {
+            FileHandle.standardError.write("usage: mdos --term <file> [--theme id] [--dark|--light] [--centered] [--source]\n".data(using: .utf8)!)
+            return 2
+        }
+        let path = (input as NSString).expandingTildeInPath
+        guard FileManager.default.fileExists(atPath: path) else {
+            FileHandle.standardError.write("mdos: no such file: \(input)\n".data(using: .utf8)!)
+            return 1
+        }
+        let dark = args.contains("--dark") ? true : args.contains("--light") ? false : CLI.systemIsDark
+        let theme = CLI.option(args, "--theme").flatMap(Theme.named) ?? Theme.named(Prefs.themeID) ?? .graphite
+        let fullWidth = !args.contains("--centered")
+        let source = args.contains("--source")
+        if args.contains("--print") || isatty(STDOUT_FILENO) == 0 || isatty(STDIN_FILENO) == 0 {
+            return printOnce(path, theme: theme, dark: dark, fullWidth: fullWidth, source: source)
+        }
+        let viewer = TerminalViewer(path: path, theme: theme, dark: dark, fullWidth: fullWidth, source: source)
+        return viewer.run()
+    }
+
+    private static func isOptionValue(_ s: String, in args: [String]) -> Bool {
+        guard let i = args.firstIndex(of: s), i > 0 else { return false }
+        return ["--theme", "--width"].contains(args[i - 1])
+    }
+
+    /// Non-interactive output for pipes and scripts: the whole document, top to bottom.
+    private static func printOnce(_ path: String, theme: Theme, dark: Bool, fullWidth: Bool, source: Bool) -> Int32 {
+        let size = TerminalViewer.terminalSize()
+        guard let rep = CLI.renderDocument(path, width: max(360, size.pixels.width / 2), theme: theme, dark: dark, fullWidth: fullWidth, source: source),
+              let png = rep.representation(using: .png, properties: [:]) else { return 1 }
+        FileHandle.standardOutput.write(Kitty.image(png, id: 1, columns: Int(size.cells.width), rows: nil, cursorStays: false))
+        FileHandle.standardOutput.write("\n".data(using: .utf8)!)
+        return 0
+    }
+}
+
+/// Kitty graphics protocol escapes.
+enum Kitty {
+    /// Transmit and display a PNG in 4096-byte base64 chunks. `q=2` silences replies,
+    /// `c`/`r` scale it to a cell box, `C=1` keeps the cursor where it was.
+    static func image(_ png: Data, id: UInt32, columns: Int, rows: Int?, cursorStays: Bool) -> Data {
+        let b64 = png.base64EncodedString()
+        var out = ""
+        var index = b64.startIndex
+        var first = true
+        while index < b64.endIndex {
+            let end = b64.index(index, offsetBy: 4096, limitedBy: b64.endIndex) ?? b64.endIndex
+            let more = end < b64.endIndex ? 1 : 0
+            var control = "m=\(more)"
+            if first {
+                control = "a=T,f=100,i=\(id),q=2"
+                if columns > 0 { control += ",c=\(columns)" }
+                if let rows { control += ",r=\(rows)" }
+                if cursorStays { control += ",C=1" }
+                control += ",m=\(more)"
+            }
+            out += "\u{1B}_G\(control);\(b64[index..<end])\u{1B}\\"
+            index = end
+            first = false
+        }
+        return out.data(using: .utf8)!
+    }
+
+    static func delete(id: UInt32) -> String { "\u{1B}_Ga=d,d=I,i=\(id),q=2\u{1B}\\" }
+    static let deleteAll = "\u{1B}_Ga=d,d=A,q=2\u{1B}\\"
+}
+
+nonisolated(unsafe) private var terminalResized: sig_atomic_t = 0
+
+@MainActor
+final class TerminalViewer {
+    private enum Mode { case document, outline(Int), search(String) }
+
+    private let path: String
+    private let controller = DocumentController()
+    private var theme: Theme
+    private var dark: Bool
+    private var mode: Mode = .document
+    private var cells = CGSize(width: 80, height: 24)
+    private var pixels = CGSize(width: 1280, height: 768)
+    private var scrollY: CGFloat = 0
+    private var imageID: UInt32 = 1
+    private var needsDraw = true
+    private var modified: Date?
+    private var query = ""
+    private var matches: [CGFloat] = []
+    private var matchIndex = 0
+    private var message: String?
+    private var original = termios()
+
+    init(path: String, theme: Theme, dark: Bool, fullWidth: Bool, source: Bool) {
+        self.path = path
+        self.theme = theme
+        self.dark = dark
+        controller.themeOverride = theme
+        controller.fullWidthOverride = fullWidth
+        controller.showSource = source
+    }
+
+    // MARK: Geometry
+
+    static func terminalSize() -> (cells: CGSize, pixels: CGSize) {
+        var w = winsize()
+        for fd in [STDOUT_FILENO, STDIN_FILENO, STDERR_FILENO] where ioctl(fd, TIOCGWINSZ, &w) == 0 && w.ws_col > 0 {
+            let cols = CGFloat(w.ws_col), rows = CGFloat(w.ws_row)
+            let px = w.ws_xpixel > 0 ? CGFloat(w.ws_xpixel) : cols * 16
+            let py = w.ws_ypixel > 0 ? CGFloat(w.ws_ypixel) : rows * 32
+            return (CGSize(width: cols, height: rows), CGSize(width: px, height: py))
+        }
+        return (CGSize(width: 100, height: 40), CGSize(width: 1600, height: 1280))
+    }
+
+    private var cellHeightPt: CGFloat { pixels.height / max(cells.height, 1) / 2 }
+    private var viewportRows: Int { max(1, Int(cells.height) - 1) }
+    /// Visible document area in points (the bitmap is 2x, one pixel per terminal pixel).
+    private var viewport: CGSize { CGSize(width: pixels.width / 2, height: CGFloat(viewportRows) * cellHeightPt) }
+    private var docHeight: CGFloat { max(controller.contentHeight, viewport.height) }
+    private var maxScroll: CGFloat { max(0, docHeight - viewport.height) }
+
+    // MARK: Lifecycle
+
+    func run() -> Int32 {
+        let size = Self.terminalSize()
+        cells = size.cells
+        pixels = size.pixels
+        controller.view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        layoutController()
+        guard load() else { return 1 }
+        enterTerminal()
+        defer { leaveTerminal() }
+        signal(SIGWINCH) { _ in terminalResized = 1 }
+
+        var buffer: [UInt8] = []
+        var lastCheck = Date()
+        while true {
+            if terminalResized != 0 {
+                terminalResized = 0
+                let s = Self.terminalSize()
+                if s.cells != cells || s.pixels != pixels {
+                    cells = s.cells
+                    pixels = s.pixels
+                    out("\u{1B}[2J")
+                    layoutController()
+                    needsDraw = true
+                }
+            }
+            if Date().timeIntervalSince(lastCheck) > 0.4 {
+                lastCheck = Date()
+                reloadIfChanged()
+            }
+            if needsDraw { draw(); needsDraw = false }
+
+            var fds = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+            guard poll(&fds, 1, 120) > 0 else { continue }
+            var chunk = [UInt8](repeating: 0, count: 256)
+            let n = read(STDIN_FILENO, &chunk, chunk.count)
+            if n <= 0 { continue }
+            buffer += chunk[0..<n]
+            while !buffer.isEmpty {
+                guard let (key, used) = Self.parseKey(buffer) else { break }
+                buffer.removeFirst(used)
+                if !handle(key) { return 0 }
+            }
+        }
+    }
+
+    private func layoutController() {
+        controller.view.frame = CGRect(origin: .zero, size: viewport)
+        controller.view.layoutSubtreeIfNeeded()
+        scrollY = min(scrollY, maxScroll)
+    }
+
+    private func load() -> Bool {
+        guard let data = FileManager.default.contents(atPath: path) else { return false }
+        modified = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+        controller.show(text: String(decoding: data, as: UTF8.self), fileURL: URL(fileURLWithPath: path).standardizedFileURL)
+        controller.view.layoutSubtreeIfNeeded()
+        scrollY = min(scrollY, maxScroll)
+        needsDraw = true
+        return true
+    }
+
+    private func reloadIfChanged() {
+        let m = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+        if m != modified { _ = load(); refreshSearch() }
+    }
+
+    private func enterTerminal() {
+        tcgetattr(STDIN_FILENO, &original)
+        var raw = original
+        raw.c_lflag &= ~tcflag_t(ECHO | ICANON | ISIG | IEXTEN)
+        raw.c_iflag &= ~tcflag_t(IXON | ICRNL)
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw)
+        // Alternate screen, hidden cursor, SGR mouse reporting for the wheel.
+        out("\u{1B}[?1049h\u{1B}[?25l\u{1B}[?1000h\u{1B}[?1006h\u{1B}[2J")
+    }
+
+    private func leaveTerminal() {
+        out(Kitty.deleteAll + "\u{1B}[?1006l\u{1B}[?1000l\u{1B}[?25h\u{1B}[?1049l")
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &original)
+    }
+
+    private func out(_ s: String) { FileHandle.standardOutput.write(s.data(using: .utf8)!) }
+
+    // MARK: Drawing
+
+    private func draw() {
+        switch mode {
+        case .document, .search: drawDocument()
+        case .outline(let selected): drawOutline(selected)
+        }
+        drawStatus()
+    }
+
+    private func drawDocument() {
+        scrollY = max(0, min(scrollY, maxScroll))
+        let area = CGRect(x: 0, y: scrollY, width: viewport.width, height: viewport.height)
+        let doc = controller.documentView
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(area.width * 2), pixelsHigh: Int(area.height * 2),
+                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return }
+        rep.size = area.size
+        doc.cacheDisplay(in: area, to: rep)
+        guard let png = rep.representation(using: .png, properties: [:]) else { return }
+        // Draw the new frame, then remove the old one, so scrolling never flashes empty.
+        let old = imageID
+        imageID = imageID == 1 ? 2 : 1
+        out("\u{1B}[H")
+        FileHandle.standardOutput.write(Kitty.image(png, id: imageID, columns: Int(cells.width), rows: viewportRows, cursorStays: true))
+        out(Kitty.delete(id: old))
+    }
+
+    private func drawOutline(_ selected: Int) {
+        let t = resolved
+        let items = controller.outlineItems
+        out(Kitty.deleteAll + "\u{1B}[H\u{1B}[2J")
+        let fg = ansi(t.text), dim = ansi(t.tertiaryText), sec = ansi(t.secondaryText), sel = ansiBG(t.surfaceStrong), acc = ansi(t.accent)
+        out("\u{1B}[1;3H\(dim)OUTLINE\u{1B}[0m")
+        guard !items.isEmpty else { out("\u{1B}[3;3H\(sec)No headings\u{1B}[0m"); return }
+        let minLevel = items.map(\.level).min() ?? 1
+        let visible = viewportRows - 3
+        let start = max(0, min(selected - visible / 2, items.count - visible))
+        for (row, i) in (start..<min(items.count, start + visible)).enumerated() {
+            let item = items[i]
+            let indent = String(repeating: "  ", count: item.level - minLevel)
+            var line = indent + item.text
+            let width = Int(cells.width) - 6
+            if line.count > width { line = String(line.prefix(width - 1)) + "…" }
+            let isSel = i == selected
+            let color = isSel ? fg : (item.level - minLevel >= 2 ? dim : sec)
+            let marker = isSel ? "\(acc)▍\u{1B}[0m" : " "
+            let pad = String(repeating: " ", count: max(0, width - line.count))
+            out("\u{1B}[\(row + 3);2H\(marker)\(isSel ? sel : "")\(color) \(line)\(pad)\u{1B}[0m")
+        }
+    }
+
+    private func drawStatus() {
+        let t = resolved
+        let row = Int(cells.height)
+        let name = (path as NSString).lastPathComponent
+        let percent = maxScroll > 0 ? Int((scrollY / maxScroll * 100).rounded()) : 100
+        var left: String
+        var right: String
+        switch mode {
+        case .document:
+            let view = controller.showSource ? "Source" : "Preview"
+            let found = query.isEmpty ? "" : (matches.isEmpty ? "  no match: \(query)" : "  \(matchIndex + 1)/\(matches.count): \(query)")
+            left = " \(name)  \(percent)%  \(view)\(found)"
+            right = message ?? "j/k scroll  space page  o outline  / find  s source  w width  t theme  m mode  q quit "
+        case .outline:
+            left = " \(name)  Outline"
+            right = "j/k move  enter jump  esc back "
+        case .search(let text):
+            left = " /\(text)▏"
+            right = "enter find  esc cancel "
+        }
+        let width = Int(cells.width)
+        if left.count + right.count > width { right = "" }
+        if left.count > width { left = String(left.prefix(width)) }
+        let gap = String(repeating: " ", count: max(0, width - left.count - right.count))
+        out("\u{1B}[\(row);1H\(ansiBG(t.surface))\(ansi(t.secondaryText))\(left)\(gap)\(ansi(t.tertiaryText))\(right)\u{1B}[0m")
+        message = nil
+    }
+
+    private var resolved: ResolvedTheme { theme.resolved(dark: dark) }
+
+    private func ansi(_ c: NSColor) -> String {
+        let s = c.usingColorSpace(.sRGB) ?? c
+        return "\u{1B}[38;2;\(Int(s.redComponent * 255));\(Int(s.greenComponent * 255));\(Int(s.blueComponent * 255))m"
+    }
+
+    private func ansiBG(_ c: NSColor) -> String {
+        let s = c.usingColorSpace(.sRGB) ?? c
+        return "\u{1B}[48;2;\(Int(s.redComponent * 255));\(Int(s.greenComponent * 255));\(Int(s.blueComponent * 255))m"
+    }
+
+    // MARK: Input
+
+    enum Key: Equatable {
+        case char(Character), up, down, pageUp, pageDown, home, end, enter, escape, backspace, tab
+        case wheelUp, wheelDown, ctrl(Character), ignored
+    }
+
+    /// Parses one key from the front of the buffer; nil when a sequence is incomplete.
+    static func parseKey(_ b: [UInt8]) -> (Key, Int)? {
+        guard let first = b.first else { return nil }
+        if first == 27 {
+            if b.count == 1 { return (.escape, 1) }
+            guard b[1] == 91 || b[1] == 79 else { return (.escape, 1) }
+            guard b.count >= 3 else { return nil }
+            if b[2] == 60 { // SGR mouse: ESC [ < btn ; x ; y M|m
+                guard let end = b.firstIndex(where: { $0 == 77 || $0 == 109 }) else { return nil }
+                let body = String(decoding: b[3..<end], as: UTF8.self).split(separator: ";")
+                let button = Int(body.first ?? "") ?? 0
+                return (button == 64 ? .wheelUp : button == 65 ? .wheelDown : .ignored, end + 1)
+            }
+            switch b[2] {
+            case 65: return (.up, 3)
+            case 66: return (.down, 3)
+            case 72: return (.home, 3)
+            case 70: return (.end, 3)
+            default: break
+            }
+            if let tilde = b[2...].firstIndex(of: 126) {
+                let code = String(decoding: b[2..<tilde], as: UTF8.self)
+                let key: Key = ["5": .pageUp, "6": .pageDown, "1": .home, "4": .end, "7": .home, "8": .end][code] ?? .ignored
+                return (key, tilde + 1)
+            }
+            if b[2] >= 64 && b[2] <= 126 { return (.ignored, 3) }
+            return b.count > 8 ? (.ignored, b.count) : nil
+        }
+        switch first {
+        case 13, 10: return (.enter, 1)
+        case 127, 8: return (.backspace, 1)
+        case 9: return (.tab, 1)
+        case 1...26: return (.ctrl(Character(UnicodeScalar(first + 96))), 1)
+        default: break
+        }
+        // UTF-8 character
+        let len = first < 0x80 ? 1 : first < 0xE0 ? 2 : first < 0xF0 ? 3 : 4
+        guard b.count >= len else { return nil }
+        let s = String(decoding: b[0..<len], as: UTF8.self)
+        return (s.first.map { .char($0) } ?? .ignored, len)
+    }
+
+    /// Returns false to quit.
+    private func handle(_ key: Key) -> Bool {
+        switch mode {
+        case .document: return handleDocument(key)
+        case .outline(let selected): handleOutline(key, selected); return true
+        case .search(let text): handleSearch(key, text); return true
+        }
+    }
+
+    private func scroll(by dy: CGFloat) {
+        let target = max(0, min(scrollY + dy, maxScroll))
+        if target != scrollY { scrollY = target; needsDraw = true }
+    }
+
+    private func handleDocument(_ key: Key) -> Bool {
+        let line = cellHeightPt * 3
+        let page = viewport.height - cellHeightPt * 2
+        switch key {
+        case .char("q"), .ctrl("c"): return false
+        case .char("j"), .down, .wheelDown: scroll(by: line)
+        case .char("k"), .up, .wheelUp: scroll(by: -line)
+        case .char(" "), .char("f"), .pageDown, .ctrl("f"): scroll(by: page)
+        case .char("b"), .pageUp, .ctrl("b"): scroll(by: -page)
+        case .char("d"), .ctrl("d"): scroll(by: page / 2)
+        case .char("u"), .ctrl("u"): scroll(by: -page / 2)
+        case .char("g"), .home: scroll(by: -scrollY)
+        case .char("G"), .end: scroll(by: maxScroll - scrollY)
+        case .char("o"), .tab:
+            let items = controller.outlineItems
+            let current = items.lastIndex { (controller.headingY($0.id) ?? 0) <= scrollY + 4 } ?? 0
+            mode = .outline(current)
+            needsDraw = true
+        case .char("/"):
+            mode = .search("")
+            needsDraw = true
+        case .char("n"): jumpMatch(1)
+        case .char("N"): jumpMatch(-1)
+        case .char("s"):
+            controller.showSource.toggle()
+            refreshSearch()
+            scrollY = min(scrollY, maxScroll)
+            needsDraw = true
+        case .char("w"):
+            controller.fullWidthOverride = !(controller.fullWidthOverride ?? true)
+            rebuild(message: controller.fullWidthOverride == true ? "full width" : "centered")
+        case .char("t"):
+            let all = Theme.all
+            let i = ((all.firstIndex { $0.id == theme.id } ?? 0) + 1) % all.count
+            theme = all[i]
+            controller.themeOverride = theme
+            rebuild(message: "theme: \(theme.name)")
+        case .char("m"):
+            dark.toggle()
+            controller.view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            rebuild(message: dark ? "dark" : "light")
+        case .char("r"), .ctrl("l"):
+            _ = load()
+            refreshSearch()
+            out("\u{1B}[2J")
+            needsDraw = true
+        case .escape:
+            if !query.isEmpty { query = ""; matches = []; controller.highlightMatches("", currentY: nil); needsDraw = true }
+        default: break
+        }
+        return true
+    }
+
+    private func rebuild(message: String) {
+        controller.reapplyTheme()
+        controller.view.layoutSubtreeIfNeeded()
+        refreshSearch()
+        scrollY = min(scrollY, maxScroll)
+        self.message = message + " "
+        needsDraw = true
+    }
+
+    private func handleOutline(_ key: Key, _ selected: Int) {
+        let count = controller.outlineItems.count
+        switch key {
+        case .char("j"), .down, .wheelDown: mode = .outline(min(max(0, count - 1), selected + 1))
+        case .char("k"), .up, .wheelUp: mode = .outline(max(0, selected - 1))
+        case .char("g"), .home: mode = .outline(0)
+        case .char("G"), .end: mode = .outline(max(0, count - 1))
+        case .enter:
+            if let item = controller.outlineItems[safe: selected], let y = controller.headingY(item.id) {
+                scrollY = max(0, min(y - cellHeightPt, maxScroll))
+            }
+            mode = .document
+            out("\u{1B}[2J")
+        case .escape, .char("o"), .char("q"), .tab:
+            mode = .document
+            out("\u{1B}[2J")
+        default: break
+        }
+        needsDraw = true
+    }
+
+    private func handleSearch(_ key: Key, _ text: String) {
+        switch key {
+        case .enter:
+            query = text
+            mode = .document
+            refreshSearch()
+            if let first = matches.firstIndex(where: { $0 >= scrollY }) ?? (matches.isEmpty ? nil : 0) {
+                matchIndex = first
+                jumpMatch(0)
+            }
+        case .escape, .ctrl("c"):
+            mode = .document
+        case .backspace:
+            mode = .search(String(text.dropLast()))
+        case .char(let c):
+            mode = .search(text + String(c))
+        default: break
+        }
+        needsDraw = true
+    }
+
+    private func refreshSearch() {
+        matches = controller.matchOffsets(query)
+        matchIndex = min(matchIndex, max(0, matches.count - 1))
+        controller.highlightMatches(query, currentY: matches[safe: matchIndex])
+    }
+
+    private func jumpMatch(_ step: Int) {
+        guard !matches.isEmpty else { return }
+        matchIndex = (matchIndex + step + matches.count) % matches.count
+        let y = matches[matchIndex]
+        controller.highlightMatches(query, currentY: y)
+        if y < scrollY + cellHeightPt || y > scrollY + viewport.height - cellHeightPt * 3 {
+            scrollY = max(0, min(y - viewport.height / 3, maxScroll))
+        }
+        needsDraw = true
+    }
+}
