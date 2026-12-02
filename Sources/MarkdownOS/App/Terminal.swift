@@ -75,6 +75,43 @@ enum Kitty {
     }
 
     static func delete(id: UInt32) -> String { "\u{1B}_Ga=d,d=I,i=\(id),q=2\u{1B}\\" }
+
+    /// Transmits a PNG without displaying it. Locally it goes through a temporary file the
+    /// terminal reads and deletes (no image bytes through the pty); over SSH it is sent inline.
+    static func transmit(_ png: Data, id: UInt32, viaFile: Bool) -> Data {
+        if viaFile {
+            let path = "/tmp/mdos-tty-graphics-protocol-\(getpid())-\(id).png"
+            if (try? png.write(to: URL(fileURLWithPath: path))) != nil {
+                let b64 = Data(path.utf8).base64EncodedString()
+                return "\u{1B}_Ga=t,f=100,t=t,i=\(id),q=2;\(b64)\u{1B}\\".data(using: .utf8)!
+            }
+        }
+        let b64 = png.base64EncodedString()
+        var out = ""
+        var index = b64.startIndex
+        var first = true
+        while index < b64.endIndex {
+            let end = b64.index(index, offsetBy: 4096, limitedBy: b64.endIndex) ?? b64.endIndex
+            let more = end < b64.endIndex ? 1 : 0
+            out += "\u{1B}_G\(first ? "a=t,f=100,i=\(id),q=2," : "")m=\(more);\(b64[index..<end])\u{1B}\\"
+            index = end
+            first = false
+        }
+        return out.data(using: .utf8)!
+    }
+
+    /// A virtual placement: the image is shown wherever its Unicode placeholder cells are.
+    static func virtualPlacement(id: UInt32, columns: Int) -> String {
+        "\u{1B}_Ga=p,U=1,i=\(id),c=\(columns),r=1,q=2\u{1B}\\"
+    }
+
+    /// One row of placeholder cells for image `id` (the id rides in the 24-bit foreground
+    /// color). The first cell names row 0 and column 0; the rest continue left to right.
+    static func placeholderRow(id: UInt32, columns: Int) -> String {
+        let color = "\u{1B}[38;2;\((id >> 16) & 255);\((id >> 8) & 255);\(id & 255)m"
+        let placeholder = "\u{10EEEE}"
+        return color + placeholder + "\u{0305}\u{0305}" + String(repeating: placeholder, count: max(0, columns - 1))
+    }
     static let deleteAll = "\u{1B}_Ga=d,d=A,q=2\u{1B}\\"
 }
 
@@ -101,7 +138,10 @@ final class TerminalViewer {
     private var pixels = CGSize(width: 1280, height: 768)
     private var scrollY: CGFloat = 0
     private var imageID: UInt32 = 1
-    private var needsDraw = true
+    /// Any redraw that is not a pure scroll means the page content changed: tiles are redrawn.
+    private var needsDraw = true {
+        didSet { if needsDraw && !scrollOnly { tilesDirty = true } }
+    }
     private var modified: Date?
     private var query = ""
     private var matches: [CGFloat] = []
@@ -115,6 +155,16 @@ final class TerminalViewer {
     private var drag: (start: CGPoint, cell: CGPoint, hit: (NSView, Int)?, moved: Bool)?
     private var diagramView: DiagramView?
     private var history: [(String, CGFloat)] = []
+    /// Page tiles already stored in the terminal: tile index -> image id.
+    private var tiles: [Int: UInt32] = [:]
+    private var nextTileID: UInt32 = 100
+    private var tilesDirty = true
+    private var scrollOnly = false
+    private let transmitViaFile: Bool = {
+        let env = ProcessInfo.processInfo.environment
+        if let mode = env["MDOS_KITTY_TRANSFER"] { return mode == "file" }
+        return env["SSH_CONNECTION"] == nil && env["SSH_TTY"] == nil
+    }()
     /// Invisible window hosting the document, so its controls get real mouse events.
     private var host: NSWindow?
 
@@ -160,6 +210,9 @@ final class TerminalViewer {
         let size = Self.terminalSize()
         cells = size.cells
         pixels = size.pixels
+        if let log = ProcessInfo.processInfo.environment["MDOS_DEBUG_LOG"] {
+            debugLog("start cells=\(cells) pixels=\(pixels) viewport=\(viewport) cellPt=\(cellHeightPt)", to: log)
+        }
         controller.view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         let window = NSWindow(contentRect: CGRect(origin: .zero, size: viewport), styleMask: [.borderless],
                               backing: .buffered, defer: true)
@@ -195,7 +248,7 @@ final class TerminalViewer {
             if needsDraw { draw(); needsDraw = false }
 
             var fds = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
-            guard poll(&fds, 1, 120) > 0 else { continue }
+            guard poll(&fds, 1, 120) > 0 else { prefetchTiles(); continue }
             var chunk = [UInt8](repeating: 0, count: 512)
             let n = read(STDIN_FILENO, &chunk, chunk.count)
             if n <= 0 { continue }
@@ -281,7 +334,18 @@ final class TerminalViewer {
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &original)
     }
 
-    private func out(_ s: String) { FileHandle.standardOutput.write(s.data(using: .utf8)!) }
+    private func out(_ s: String) {
+        if let log = ProcessInfo.processInfo.environment["MDOS_DEBUG_LOG"], s.contains("a=p") || s.contains("a=t") {
+            debugLog(String(s.replacingOccurrences(of: "\u{1B}", with: "^[").prefix(400)), to: log)
+        }
+        FileHandle.standardOutput.write(s.data(using: .utf8)!)
+    }
+
+    private func debugLog(_ line: String, to path: String) {
+        let text = line + "\n"
+        if let h = FileHandle(forWritingAtPath: path) { h.seekToEndOfFile(); h.write(text.data(using: .utf8)!); try? h.close() }
+        else { try? text.write(toFile: path, atomically: false, encoding: .utf8) }
+    }
 
     /// Copies to the system clipboard, and through OSC 52 so it also works over SSH.
     private func copy(_ text: String, what: String) {
@@ -325,27 +389,108 @@ final class TerminalViewer {
         out(Kitty.delete(id: old))
     }
 
+    /// Rendering happens a screen at a time; the result is sliced into one-row strips.
+    private var chunkHeight: CGFloat { CGFloat(viewportRows) * cellHeightPt }
+    private var cellHeightPx: Int { Int((cellHeightPt * 2).rounded()) }
+
+    /// MDOS_KITTY_MODE=frames sends one full image per redraw instead of stored strips.
+    private let framesMode = ProcessInfo.processInfo.environment["MDOS_KITTY_MODE"] == "frames"
+
     private func drawDocument() {
+        if framesMode { return drawFrame() }
+        if tilesDirty { dropTiles() }
+        // Scroll by whole text rows: every screen row shows exactly one stored strip.
+        scrollY = max(0, min((scrollY / cellHeightPt).rounded() * cellHeightPt, maxScroll))
+        let topRow = Int((scrollY / cellHeightPt).rounded())
+        let cols = Int(cells.width)
+        // Each row is written as Unicode placeholder cells that reference a stored strip,
+        // so the terminal places the image in its own cell grid; scrolling only rewrites text.
+        var commands = "\u{1B}[H"
+        for r in 0..<viewportRows {
+            commands += "\u{1B}[\(r + 1);1H"
+            if let id = stripID(topRow + r) {
+                commands += Kitty.placeholderRow(id: id, columns: cols)
+            } else {
+                commands += "\u{1B}[0m\u{1B}[K"
+            }
+        }
+        commands += "\u{1B}[0m"
+        out(commands)
+    }
+
+    /// One full image of the visible area, sent fresh on every redraw.
+    private func drawFrame() {
         scrollY = max(0, min(scrollY, maxScroll))
         let area = CGRect(x: 0, y: scrollY, width: viewport.width, height: viewport.height)
         guard let rep = bitmap(area.size) else { return }
         controller.prepareCapture(area)
         controller.documentView.cacheDisplay(in: area, to: rep)
-        if let f = focus, let unit = units[safe: f] {
-            // Focus ring drawn over the frame (bitmap coordinates are y-up).
-            NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-            let r = unit.rect.insetBy(dx: -4, dy: -3)
-            let local = CGRect(x: r.minX, y: area.height - (r.maxY - scrollY), width: r.width, height: r.height)
-            let path = NSBezierPath(roundedRect: local, xRadius: 8, yRadius: 8)
-            resolved.accent.withAlphaComponent(0.07).setFill()
-            path.fill()
-            resolved.accent.setStroke()
-            path.lineWidth = 1.5
-            path.stroke()
-            NSGraphicsContext.restoreGraphicsState()
-        }
+        drawFocusRing(in: rep, area: area)
         send(rep)
+    }
+
+    /// Draws the focused block's ring into a rendered area (bitmap coordinates are y-up).
+    private func drawFocusRing(in rep: NSBitmapImageRep, area: CGRect) {
+        guard let f = focus, let unit = units[safe: f], unit.rect.intersects(area) else { return }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        let r = unit.rect.insetBy(dx: -4, dy: -3)
+        let local = CGRect(x: r.minX, y: area.height - (r.maxY - area.minY), width: r.width, height: r.height)
+        let path = NSBezierPath(roundedRect: local, xRadius: 8, yRadius: 8)
+        resolved.accent.withAlphaComponent(0.07).setFill()
+        path.fill()
+        resolved.accent.setStroke()
+        path.lineWidth = 1.5
+        path.stroke()
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
+    /// Stored image id for one document row, rendering its screen-sized chunk if needed.
+    private func stripID(_ row: Int) -> UInt32? {
+        if let id = tiles[row] { return id }
+        let rowsPerChunk = viewportRows
+        let chunk = row / rowsPerChunk
+        let rect = CGRect(x: 0, y: CGFloat(chunk * rowsPerChunk) * cellHeightPt, width: viewport.width, height: chunkHeight)
+        guard rect.minY < docHeight, let rep = bitmap(rect.size) else { return nil }
+        controller.prepareCapture(rect)
+        controller.documentView.cacheDisplay(in: rect, to: rep)
+        drawFocusRing(in: rep, area: rect)
+        guard let image = rep.cgImage else { return nil }
+        if let dump = ProcessInfo.processInfo.environment["MDOS_FRAME_DUMP"],
+           let png = rep.representation(using: .png, properties: [:]) { try? png.write(to: URL(fileURLWithPath: dump)) }
+        var payload = Data()
+        for i in 0..<rowsPerChunk {
+            let y = i * cellHeightPx
+            guard y < image.height, let strip = image.cropping(to: CGRect(x: 0, y: y, width: image.width, height: min(cellHeightPx, image.height - y))),
+                  let png = NSBitmapImageRep(cgImage: strip).representation(using: .png, properties: [:]) else { continue }
+            let id = nextTileID
+            nextTileID += 1
+            payload += Kitty.transmit(png, id: id, viaFile: transmitViaFile)
+            payload += Kitty.virtualPlacement(id: id, columns: Int(cells.width)).data(using: .utf8)!
+            tiles[chunk * rowsPerChunk + i] = id
+        }
+        FileHandle.standardOutput.write(payload)
+        return tiles[row]
+    }
+
+    /// Frees every stored strip; the next draw sends fresh ones.
+    private func dropTiles() {
+        var commands = ""
+        for id in tiles.values { commands += Kitty.delete(id: id) }
+        out(commands)
+        tiles = [:]
+        tilesDirty = false
+    }
+
+    /// While idle, render the screens just above and below so scrolling stays instant.
+    private func prefetchTiles() {
+        guard case .document = mode, !tilesDirty else { return }
+        let topRow = Int((scrollY / cellHeightPt).rounded())
+        for row in [topRow + viewportRows, topRow + viewportRows * 2, topRow - 1] where row >= 0 && tiles[row] == nil
+            && CGFloat(row) * cellHeightPt < docHeight {
+            _ = stripID(row)
+            return
+        }
     }
 
     private func drawDiagram() {
@@ -368,6 +513,7 @@ final class TerminalViewer {
         let t = resolved
         let items = controller.outlineItems
         out(Kitty.deleteAll + "\u{1B}[H\u{1B}[2J")
+        tiles = [:]
         let fg = ansi(t.text), dim = ansi(t.tertiaryText), sec = ansi(t.secondaryText), sel = ansiBG(t.surfaceStrong), acc = ansi(t.accent)
         out("\u{1B}[1;3H\(dim)OUTLINE\u{1B}[0m")
         guard !items.isEmpty else { out("\u{1B}[3;3H\(sec)No headings\u{1B}[0m"); return }
@@ -508,7 +654,11 @@ final class TerminalViewer {
 
     private func scroll(by dy: CGFloat) {
         let target = max(0, min(scrollY + dy, maxScroll))
-        if target != scrollY { scrollY = target; needsDraw = true }
+        guard target != scrollY else { return }
+        scrollY = target
+        scrollOnly = true
+        needsDraw = true
+        scrollOnly = false
     }
 
     private func docPoint(col: Int, row: Int) -> CGPoint {
@@ -806,7 +956,7 @@ final class TerminalViewer {
             mode = .document
             diagramView = nil
             drag = nil
-            out("\u{1B}[2J")
+            out(Kitty.delete(id: 1) + Kitty.delete(id: 2) + "\u{1B}[2J")
             needsDraw = true
         default: break
         }

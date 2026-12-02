@@ -6,6 +6,12 @@
 set -eu
 if [ "${1:-}" = "--term" ] || [ "${1:-}" = "-t" ]; then
   shift
+  # A standalone copy outside the app bundle, so a running terminal viewer is never
+  # mistaken for the app itself by macOS.
+  term="${MDOS_LIB_DIR:-$HOME/.local/lib/markdownos}/markdownos-term"
+  if [ -x "$term" ]; then
+    exec "$term" --kitty "$@"
+  fi
   for app in "$HOME/Applications/MarkdownOS.app" "/Applications/MarkdownOS.app"; do
     if [ -x "$app/Contents/MacOS/MarkdownOS" ]; then
       exec "$app/Contents/MacOS/MarkdownOS" --kitty "$@"

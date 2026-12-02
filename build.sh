@@ -79,5 +79,11 @@ if [ "${1:-}" = "--install" ]; then
   cp -R "$APP" "$HOME/Applications/"
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$HOME/Applications/MarkdownOS.app"
   install -m 755 bin/mdos "$HOME/.local/bin/mdos"
+  # Terminal mode runs a copy outside the app bundle, so macOS never mistakes a running
+  # terminal viewer for the app ("The application MarkdownOS is not open anymore").
+  LIB="$HOME/.local/lib/markdownos"
+  rm -rf "$LIB" && mkdir -p "$LIB"
+  cp "$HOME/Applications/MarkdownOS.app/Contents/MacOS/MarkdownOS" "$LIB/markdownos-term"
+  cp -R "$HOME/Applications/MarkdownOS.app/Contents/Resources/." "$LIB/"
   echo "installed ~/Applications/MarkdownOS.app and ~/.local/bin/mdos"
 fi

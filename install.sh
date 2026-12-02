@@ -52,6 +52,11 @@ xattr -dr com.apple.quarantine "$APP_DIR/MarkdownOS.app" 2>/dev/null || true
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
   -f "$APP_DIR/MarkdownOS.app" >/dev/null 2>&1 || true
 install -m 755 "$tmp/mdos" "$BIN_DIR/mdos"
+# Terminal mode runs a copy outside the app bundle (see bin/mdos).
+LIB_DIR="${MDOS_LIB_DIR:-$HOME/.local/lib/markdownos}"
+rm -rf "$LIB_DIR" && mkdir -p "$LIB_DIR"
+cp "$APP_DIR/MarkdownOS.app/Contents/MacOS/MarkdownOS" "$LIB_DIR/markdownos-term"
+cp -R "$APP_DIR/MarkdownOS.app/Contents/Resources/." "$LIB_DIR/"
 
 say "Installed $APP_DIR/MarkdownOS.app and $BIN_DIR/mdos ($tag)"
 case ":$PATH:" in
