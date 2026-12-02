@@ -39,7 +39,8 @@ enum Terminal {
     /// Non-interactive output for pipes and scripts: the whole document, top to bottom.
     private static func printOnce(_ path: String, theme: Theme, dark: Bool, fullWidth: Bool, source: Bool) -> Int32 {
         let size = TerminalViewer.terminalSize()
-        guard let rep = CLI.renderDocument(path, width: max(360, size.pixels.width / 2), theme: theme, dark: dark, fullWidth: fullWidth, source: source),
+        let scale = TerminalViewer.pixelsPerPoint(cells: size.cells, pixels: size.pixels)
+        guard let rep = CLI.renderDocument(path, width: max(360, size.pixels.width / scale), theme: theme, dark: dark, fullWidth: fullWidth, source: source, scale: scale),
               let png = rep.representation(using: .png, properties: [:]) else { return 1 }
         TerminalOut.write(Kitty.image(png, id: 1, columns: Int(size.cells.width), rows: nil, cursorStays: false))
         TerminalOut.write("\n")
@@ -228,11 +229,19 @@ final class TerminalViewer {
         return (CGSize(width: 100, height: 40), CGSize(width: 1600, height: 1280))
     }
 
-    private var cellHeightPt: CGFloat { pixels.height / max(cells.height, 1) / 2 }
-    private var cellWidthPt: CGFloat { pixels.width / max(cells.width, 1) / 2 }
+    /// Terminal pixels per page point, chosen so one line of body text is about one
+    /// terminal row tall, whatever the screen's pixel density (1x or Retina).
+    static func pixelsPerPoint(cells: CGSize, pixels: CGSize) -> CGFloat {
+        let cellPx = pixels.height / max(cells.height, 1)
+        return max(0.6, min(3, cellPx / 20))
+    }
+
+    private var pxPerPt: CGFloat { Self.pixelsPerPoint(cells: cells, pixels: pixels) }
+    private var cellHeightPt: CGFloat { pixels.height / max(cells.height, 1) / pxPerPt }
+    private var cellWidthPt: CGFloat { pixels.width / max(cells.width, 1) / pxPerPt }
     private var viewportRows: Int { max(1, Int(cells.height) - 1) }
     /// Visible document area in points (the bitmap is 2x, one pixel per terminal pixel).
-    private var viewport: CGSize { CGSize(width: pixels.width / 2, height: CGFloat(viewportRows) * cellHeightPt) }
+    private var viewport: CGSize { CGSize(width: pixels.width / pxPerPt, height: CGFloat(viewportRows) * cellHeightPt) }
     private var docHeight: CGFloat { max(controller.contentHeight, viewport.height) }
     private var maxScroll: CGFloat { max(0, docHeight - viewport.height) }
 
@@ -434,7 +443,7 @@ final class TerminalViewer {
     }
 
     private func bitmap(_ size: CGSize) -> NSBitmapImageRep? {
-        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2),
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int((size.width * pxPerPt).rounded()), pixelsHigh: Int((size.height * pxPerPt).rounded()),
                                    bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
                                    colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
         rep?.size = size
@@ -457,7 +466,7 @@ final class TerminalViewer {
 
     /// Rendering happens a screen at a time; the result is sliced into one-row strips.
     private var chunkHeight: CGFloat { CGFloat(viewportRows) * cellHeightPt }
-    private var cellHeightPx: Int { Int((cellHeightPt * 2).rounded()) }
+    private var cellHeightPx: Int { Int((cellHeightPt * pxPerPt).rounded()) }
 
     /// MDOS_KITTY_MODE=frames sends one full image per redraw instead of stored strips.
     private let framesMode = ProcessInfo.processInfo.environment["MDOS_KITTY_MODE"] == "frames"
@@ -930,7 +939,7 @@ final class TerminalViewer {
 
     /// Changes the document's text size, keeping the reading position (as a fraction).
     private func zoomPage(to value: CGFloat) {
-        let scale = max(0.6, min(2.5, (value * 10).rounded() / 10))
+        let scale = max(0.4, min(2.5, (value * 10).rounded() / 10))
         guard scale != (controller.scaleOverride ?? CGFloat(Prefs.zoom)) else { return }
         let fraction = maxScroll > 0 ? scrollY / maxScroll : 0
         controller.scaleOverride = scale
