@@ -41,10 +41,46 @@ enum Terminal {
         let size = TerminalViewer.terminalSize()
         guard let rep = CLI.renderDocument(path, width: max(360, size.pixels.width / 2), theme: theme, dark: dark, fullWidth: fullWidth, source: source),
               let png = rep.representation(using: .png, properties: [:]) else { return 1 }
-        FileHandle.standardOutput.write(Kitty.image(png, id: 1, columns: Int(size.cells.width), rows: nil, cursorStays: false))
-        FileHandle.standardOutput.write("\n".data(using: .utf8)!)
+        TerminalOut.write(Kitty.image(png, id: 1, columns: Int(size.cells.width), rows: nil, cursorStays: false))
+        TerminalOut.write("\n")
         return 0
     }
+}
+
+/// Writes to the terminal with plain POSIX write: a lost connection (laptop sleep, a Rex
+/// client reconnecting) returns an error here instead of crashing the process.
+enum TerminalOut {
+    nonisolated(unsafe) static var broken = false
+
+    static func write(_ data: Data) {
+        guard !data.isEmpty else { return }
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            guard var p = raw.baseAddress else { return }
+            var left = raw.count
+            var stalls = 0
+            while left > 0 {
+                let n = Darwin.write(STDOUT_FILENO, p, left)
+                if n > 0 {
+                    p += n
+                    left -= n
+                    stalls = 0
+                    continue
+                }
+                if n < 0 && (errno == EINTR) { continue }
+                if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && stalls < 50 {
+                    stalls += 1
+                    var fds = pollfd(fd: STDOUT_FILENO, events: Int16(POLLOUT), revents: 0)
+                    _ = poll(&fds, 1, 100)
+                    continue
+                }
+                broken = true
+                return
+            }
+            broken = false
+        }
+    }
+
+    static func write(_ s: String) { write(Data(s.utf8)) }
 }
 
 /// Kitty graphics protocol escapes.
@@ -116,6 +152,7 @@ enum Kitty {
 }
 
 nonisolated(unsafe) private var terminalResized: sig_atomic_t = 0
+nonisolated(unsafe) private var terminalQuit: sig_atomic_t = 0
 
 @MainActor
 final class TerminalViewer {
@@ -224,10 +261,28 @@ final class TerminalViewer {
         enterTerminal()
         defer { leaveTerminal() }
         signal(SIGWINCH) { _ in terminalResized = 1 }
+        // Hang-up (terminal closed) or termination: leave the screen clean instead of dying
+        // with the terminal still in mouse and full-screen mode.
+        signal(SIGHUP) { _ in terminalQuit = 1 }
+        signal(SIGTERM) { _ in terminalQuit = 1 }
+        signal(SIGPIPE, SIG_IGN)
 
         var buffer: [UInt8] = []
         var lastCheck = Date()
+        var lastTurn = Date()
+        var brokenTurns = 0
         while true {
+            if terminalQuit != 0 { return 0 }
+            brokenTurns = TerminalOut.broken ? brokenTurns + 1 : 0
+            if brokenTurns > 100 { return 1 }   // terminal unreachable for good
+            // A long gap between loop turns means the Mac slept or the terminal reconnected:
+            // restore the terminal modes and send the page again.
+            if Date().timeIntervalSince(lastTurn) > 3 || TerminalOut.broken {
+                restoreModes()
+                tilesDirty = true
+                needsDraw = true
+            }
+            lastTurn = Date()
             if terminalResized != 0 {
                 terminalResized = 0
                 let s = Self.terminalSize()
@@ -248,7 +303,13 @@ final class TerminalViewer {
             if needsDraw { draw(); needsDraw = false }
 
             var fds = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
-            guard poll(&fds, 1, 120) > 0 else { prefetchTiles(); continue }
+            guard poll(&fds, 1, 120) > 0 else {
+                // A lone Esc with nothing after it is the Esc key, not the start of a sequence.
+                if buffer == [27] { buffer = []; if !handle(.escape) { return 0 } }
+                prefetchTiles()
+                continue
+            }
+            if fds.revents & Int16(POLLHUP) != 0 { return 0 }
             var chunk = [UInt8](repeating: 0, count: 512)
             let n = read(STDIN_FILENO, &chunk, chunk.count)
             if n <= 0 { continue }
@@ -329,6 +390,11 @@ final class TerminalViewer {
         out("\u{1B}[?1049h\u{1B}[?25l\u{1B}[?7l\u{1B}[?1002h\u{1B}[?1006h\u{1B}[2J")
     }
 
+    /// Re-sends the screen and input modes (alternate screen, no cursor, no wrap, mouse).
+    private func restoreModes() {
+        out("\u{1B}[?1049h\u{1B}[?25l\u{1B}[?7l\u{1B}[?1002h\u{1B}[?1006h\u{1B}[2J")
+    }
+
     private func leaveTerminal() {
         out(Kitty.deleteAll + "\u{1B}[?1006l\u{1B}[?1002l\u{1B}[?7h\u{1B}[?25h\u{1B}[?1049l")
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &original)
@@ -338,7 +404,7 @@ final class TerminalViewer {
         if let log = ProcessInfo.processInfo.environment["MDOS_DEBUG_LOG"], s.contains("a=p") || s.contains("a=t") {
             debugLog(String(s.replacingOccurrences(of: "\u{1B}", with: "^[").prefix(400)), to: log)
         }
-        FileHandle.standardOutput.write(s.data(using: .utf8)!)
+        TerminalOut.write(s)
     }
 
     private func debugLog(_ line: String, to path: String) {
@@ -385,7 +451,7 @@ final class TerminalViewer {
         let old = imageID
         imageID = imageID == 1 ? 2 : 1
         out("\u{1B}[H")
-        FileHandle.standardOutput.write(Kitty.image(png, id: imageID, columns: Int(cells.width), rows: viewportRows, cursorStays: true))
+        TerminalOut.write(Kitty.image(png, id: imageID, columns: Int(cells.width), rows: viewportRows, cursorStays: true))
         out(Kitty.delete(id: old))
     }
 
@@ -469,7 +535,7 @@ final class TerminalViewer {
             payload += Kitty.virtualPlacement(id: id, columns: Int(cells.width)).data(using: .utf8)!
             tiles[chunk * rowsPerChunk + i] = id
         }
-        FileHandle.standardOutput.write(payload)
+        TerminalOut.write(payload)
         return tiles[row]
     }
 
@@ -595,7 +661,7 @@ final class TerminalViewer {
     static func parseKey(_ b: [UInt8]) -> (Key, Int)? {
         guard let first = b.first else { return nil }
         if first == 27 {
-            if b.count == 1 { return (.escape, 1) }
+            if b.count == 1 { return nil }
             guard b[1] == 91 || b[1] == 79 else { return (.escape, 1) }
             guard b.count >= 3 else { return nil }
             if b[2] == 60 { // SGR mouse: ESC [ < btn ; col ; row M|m
