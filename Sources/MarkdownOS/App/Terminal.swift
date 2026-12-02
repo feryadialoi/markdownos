@@ -403,7 +403,7 @@ final class TerminalViewer {
             left = " \(name)  \(percent)%  \(view)\(focused)\(found)"
             right = message ?? (focus != nil
                 ? "y copy  enter open  [ ] blocks  esc clear "
-                : "j/k scroll  [ ] blocks  drag select  click open  z zoom  o outline  / find  s source  t theme  q quit ")
+                : "j/k scroll  +/- text size  [ ] blocks  drag select  click open  z diagram  o outline  / find  s source  t theme  q quit ")
         case .outline:
             left = " \(name)  Outline"
             right = "j/k move  enter jump  esc back "
@@ -552,6 +552,11 @@ final class TerminalViewer {
         case .char("g"), .home: scroll(by: -scrollY)
         case .char("G"), .end: scroll(by: maxScroll - scrollY)
 
+        // Page zoom (text size), like Cmd = and Cmd - in the app.
+        case .char("+"), .char("="): zoomPage(to: (controller.scaleOverride ?? CGFloat(Prefs.zoom)) + 0.1)
+        case .char("-"), .char("_"): zoomPage(to: (controller.scaleOverride ?? CGFloat(Prefs.zoom)) - 0.1)
+        case .char("0"): zoomPage(to: 1)
+
         // Blocks
         case .char("]"), .char("J"):
             let next = focus.map { $0 + 1 } ?? (units.firstIndex { $0.rect.maxY > scrollY } ?? 0)
@@ -574,7 +579,9 @@ final class TerminalViewer {
             }
         case .enter, .char("z"):
             if let f = focus, let diagram = units[safe: f]?.view as? DiagramBlockView { openDiagram(diagram) }
-            else if case .char("z") = key, let d = firstVisibleDiagram() { openDiagram(d) }
+            else if case .char("z") = key {
+                if let d = firstVisibleDiagram() { openDiagram(d) } else { message = "no diagram on screen "; needsDraw = true }
+            }
         case .char("o"), .tab:
             let items = controller.outlineItems
             let current = items.lastIndex { (controller.headingY($0.id) ?? 0) <= scrollY + 4 } ?? 0
@@ -703,6 +710,18 @@ final class TerminalViewer {
         refreshSearch()
         scrollY = min(scrollY, maxScroll)
         needsDraw = true
+    }
+
+    /// Changes the document's text size, keeping the reading position (as a fraction).
+    private func zoomPage(to value: CGFloat) {
+        let scale = max(0.6, min(2.5, (value * 10).rounded() / 10))
+        guard scale != (controller.scaleOverride ?? CGFloat(Prefs.zoom)) else { return }
+        let fraction = maxScroll > 0 ? scrollY / maxScroll : 0
+        controller.scaleOverride = scale
+        controller.reapplyTheme()
+        afterRebuild()
+        scrollY = (maxScroll * fraction).rounded()
+        message = "text \(Int((scale * 100).rounded()))% "
     }
 
     private func rebuild(message: String) {

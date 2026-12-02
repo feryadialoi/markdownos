@@ -46,7 +46,8 @@ Nothing is cloned or compiled.
 - **Terminal mode**: `mdos --term README.md` opens an interactive full-screen viewer in terminals
   that support the kitty graphics protocol (kitty, Ghostty, WezTerm, Konsole, Rex), drawn with
   the same native renderer. Keys: `j`/`k` or the wheel to scroll, `space`/`b` page, `g`/`G`
-  top/bottom, `o` outline, `/` find with `n`/`N`, `s` source, `w` width, `t` theme,
+  top/bottom, `+`/`-`/`0` text size, `z` or a click to open a diagram full screen (`+`/`-`/wheel
+  zoom, drag to pan, `0` fit), `o` outline, `/` find with `n`/`N`, `s` source, `w` width, `t` theme,
   `m` light/dark, `q` quit. It reloads on save and follows terminal resizes.
 
 ## Build from source

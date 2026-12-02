@@ -174,10 +174,13 @@ final class DocumentController: NSViewController {
     /// Fixed page width mode for headless rendering; nil follows the app setting.
     var fullWidthOverride: Bool?
 
+    /// Fixed text scale for headless rendering; nil follows the app setting.
+    var scaleOverride: CGFloat?
+
     private var theme: ResolvedTheme {
         let live = ThemeStore.resolved(for: view)
-        guard let themeOverride else { return live }
-        return themeOverride.resolved(dark: live.dark, fontScale: live.scale)
+        let scale = scaleOverride ?? live.scale
+        return (themeOverride ?? ThemeStore.current).resolved(dark: live.dark, fontScale: scale)
     }
 
     /// The laid-out document view, for headless export.
