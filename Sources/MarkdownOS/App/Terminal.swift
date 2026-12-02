@@ -115,6 +115,8 @@ final class TerminalViewer {
     private var drag: (start: CGPoint, cell: CGPoint, hit: (NSView, Int)?, moved: Bool)?
     private var diagramView: DiagramView?
     private var history: [(String, CGFloat)] = []
+    /// Invisible window hosting the document, so its controls get real mouse events.
+    private var host: NSWindow?
 
     init(path: String, theme: Theme, dark: Bool, fullWidth: Bool, source: Bool) {
         self.path = path
@@ -159,6 +161,11 @@ final class TerminalViewer {
         cells = size.cells
         pixels = size.pixels
         controller.view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        let window = NSWindow(contentRect: CGRect(origin: .zero, size: viewport), styleMask: [.borderless],
+                              backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView = controller.view
+        host = window
         layoutController()
         guard load() else { return 1 }
         enterTerminal()
@@ -202,6 +209,7 @@ final class TerminalViewer {
     }
 
     private func layoutController() {
+        host?.setContentSize(viewport)
         controller.view.frame = CGRect(origin: .zero, size: viewport)
         controller.view.layoutSubtreeIfNeeded()
         scrollY = min(scrollY, maxScroll)
@@ -634,7 +642,10 @@ final class TerminalViewer {
             }
             clearSelection()
             let p = docPoint(col: col, row: row)
-            if let link = controller.link(at: p) {
+            if forwardClick(at: p) {
+                refreshUnits()
+                needsDraw = true
+            } else if let link = controller.link(at: p) {
                 controller.followLink(link)
                 needsDraw = true
             } else if let diagram = controller.diagram(at: p) {
@@ -647,6 +658,38 @@ final class TerminalViewer {
             }
         default: break
         }
+        return true
+    }
+
+    /// Delivers a click to a control inside a block (OpenAPI rows, Expand All, curl, Copy,
+    /// wrap). Text, tables and diagrams are left to the terminal's own handling.
+    private func forwardClick(at docPoint: CGPoint) -> Bool {
+        let doc = controller.documentView
+        guard let window = host, let content = window.contentView else { return false }
+        controller.prepareCapture(CGRect(x: 0, y: scrollY, width: viewport.width, height: viewport.height))
+        let windowPoint = doc.convert(docPoint, to: nil)
+        guard let hit = content.hitTest(content.superview?.convert(windowPoint, from: nil) ?? windowPoint) else { return false }
+        var chain: [NSView] = []
+        var v: NSView? = hit
+        while let cur = v, cur !== doc { chain.append(cur); v = cur.superview }
+        if chain.contains(where: { $0 is NSTextView || $0 is NSTableView || $0 is NSTableHeaderView || $0 is DiagramScrollView || $0 is DiagramToolbar }) {
+            return false
+        }
+        if let control = chain.first(where: { $0 is NSControl }) as? NSControl {
+            control.performClick(nil)
+            return true
+        }
+        let blockRoots: [AnyClass] = [RichTextBlockView.self, CardBlockView.self, OpenAPIBlockView.self, CodeBlockView.self,
+                                      TableBlockView.self, MathBlockView.self, FrontMatterView.self, DiagramBlockView.self]
+        guard let target = chain.first, !blockRoots.contains(where: { target.isKind(of: $0) }) else { return false }
+        func event(_ type: NSEvent.EventType) -> NSEvent? {
+            NSEvent.mouseEvent(with: type, location: windowPoint, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                               windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+        }
+        guard let down = event(.leftMouseDown), let up = event(.leftMouseUp) else { return false }
+        target.mouseDown(with: down)
+        target.mouseUp(with: up)
+        controller.view.layoutSubtreeIfNeeded()
         return true
     }
 
