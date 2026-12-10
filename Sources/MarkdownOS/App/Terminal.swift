@@ -473,7 +473,8 @@ final class TerminalViewer {
 
     private func drawDocument() {
         if framesMode { return drawFrame() }
-        if tilesDirty { dropTiles() }
+        // Old strips stay on screen until the new rows are written, so a redraw never flashes empty.
+        let retired = tilesDirty ? retireTiles() : []
         // Scroll by whole text rows: every screen row shows exactly one stored strip.
         scrollY = max(0, min((scrollY / cellHeightPt).rounded() * cellHeightPt, maxScroll))
         let topRow = Int((scrollY / cellHeightPt).rounded())
@@ -490,6 +491,7 @@ final class TerminalViewer {
             }
         }
         commands += "\u{1B}[0m"
+        for id in retired { commands += Kitty.delete(id: id) }
         out(commands)
     }
 
@@ -548,13 +550,13 @@ final class TerminalViewer {
         return tiles[row]
     }
 
-    /// Frees every stored strip; the next draw sends fresh ones.
-    private func dropTiles() {
-        var commands = ""
-        for id in tiles.values { commands += Kitty.delete(id: id) }
-        out(commands)
+    /// Forgets every stored strip so the next rows render fresh; returns the old ids,
+    /// which the caller deletes once the new rows are on screen.
+    private func retireTiles() -> [UInt32] {
+        let old = Array(tiles.values)
         tiles = [:]
         tilesDirty = false
+        return old
     }
 
     /// While idle, render the screens just above and below so scrolling stays instant.
@@ -884,7 +886,7 @@ final class TerminalViewer {
                 openDiagram(diagram)
             } else if let i = units.firstIndex(where: { $0.rect.contains(p) }) {
                 setFocus(i == focus ? nil : i)
-            } else {
+            } else if focus != nil {
                 focus = nil
                 needsDraw = true
             }
