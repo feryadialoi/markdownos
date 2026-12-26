@@ -284,7 +284,7 @@ enum ClassDiagram {
             }
             painter.drawEdge(pts, stroke: r.dashed ? style.dashedEdge : style.edgeStroke, start: r.start, end: r.end, into: &items)
             if let l = r.label, !l.isEmpty {
-                painter.drawEdgeLabel(l, near: layout.edgeLabels["e\(k)"], on: pts, into: &labels)
+                painter.drawEdgeLabel(l, near: layout.edgeLabels["e\(k)"], on: pts, selfLoop: r.from == r.to, into: &labels)
             }
             if r.from != r.to { cards.append((pts, r.startCard, r.endCard)) }
         }

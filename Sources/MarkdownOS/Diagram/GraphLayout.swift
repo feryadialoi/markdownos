@@ -98,6 +98,29 @@ enum GraphLayout {
     }
     """
 
+    /// A loop out of one side of `rect` and back into it, four points that end square to
+    /// the border. The label stays where dagre put it, beside the loop.
+    static func selfLoop(on rect: CGRect, label: CGPoint, labelSize: CGSize) -> [CGPoint] {
+        let normal: CGVector, gap: CGFloat, span: CGFloat
+        if label.x >= rect.maxX {
+            normal = CGVector(dx: 1, dy: 0); gap = label.x - labelSize.width / 2 - rect.maxX; span = rect.height
+        } else if label.x <= rect.minX {
+            normal = CGVector(dx: -1, dy: 0); gap = rect.minX - (label.x + labelSize.width / 2); span = rect.height
+        } else if label.y >= rect.maxY {
+            normal = CGVector(dx: 0, dy: 1); gap = label.y - labelSize.height / 2 - rect.maxY; span = rect.width
+        } else {
+            normal = CGVector(dx: 0, dy: -1); gap = rect.minY - (label.y + labelSize.height / 2); span = rect.width
+        }
+        let reach = min(30, max(14, gap - 6))
+        let half = min(10, span / 4)
+        let tangent = CGVector(dx: -normal.dy, dy: normal.dx)
+        let border = CGPoint(x: rect.midX + normal.dx * rect.width / 2, y: rect.midY + normal.dy * rect.height / 2)
+        func point(_ out: CGFloat, _ side: CGFloat) -> CGPoint {
+            CGPoint(x: border.x + normal.dx * out + tangent.dx * half * side, y: border.y + normal.dy * out + tangent.dy * half * side)
+        }
+        return [point(0, -1), point(reach, -1), point(reach, 1), point(0, 1)]
+    }
+
     static func layout(_ graph: LayoutGraph) throws -> LayoutResult {
         let ctx = try engine()
         // Drop clusters without any node below them; dagre misbehaves on empty compounds.
@@ -148,6 +171,14 @@ enum GraphLayout {
             let pts = (raw["points"] as? [[Double]] ?? []).map { CGPoint(x: $0[0], y: $0[1]) }
             result.edges[id] = pts
             if let x = raw["x"] as? Double, let y = raw["y"] as? Double { result.edgeLabels[id] = CGPoint(x: x, y: y) }
+        }
+
+        // dagre returns a self edge as 7 points around its label box, not along the node.
+        // Replace them with a loop that starts and ends on the node's border, on the side
+        // dagre reserved for the label.
+        for e in edges where e.from == e.to {
+            guard let rect = result.nodes[e.from], let label = result.edgeLabels[e.id] else { continue }
+            result.edges[e.id] = selfLoop(on: rect, label: label, labelSize: e.labelSize)
         }
 
         // Cluster rects from their contents, innermost first.

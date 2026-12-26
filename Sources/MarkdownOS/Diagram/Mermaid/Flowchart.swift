@@ -478,7 +478,7 @@ enum Flowchart {
             if let l = e.link.label, !l.isEmpty {
                 let at = layout.edgeLabels["e\(r.index)"]
                 painter.drawEdgeLabel(l, near: at, on: pts, background: painter.chipBackground(at: at, clusters: Array(layout.clusters.values)),
-                                      into: &labelItems)
+                                      selfLoop: r.from == r.to, into: &labelItems)
             }
         }
 

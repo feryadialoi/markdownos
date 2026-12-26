@@ -431,10 +431,16 @@ struct GraphPainter {
     }
 
     func drawEdgeLabel(_ text: String, near target: CGPoint?, on pts: [CGPoint], curved: Bool = true,
-                       background: NSColor? = nil, into items: inout [SceneItem]) {
+                       background: NSColor? = nil, selfLoop: Bool = false, into items: inout [SceneItem]) {
         guard !text.isEmpty, pts.count >= 2 else { return }
         let s = style.edgeLabel(text)
         let size = style.measure(s, maxWidth: 170)
+        // A self loop is short: the label sits in the space layout kept for it, beside the loop.
+        if selfLoop, let c = target {
+            items.append(.text(s, rect: CGRect(x: c.x - size.width / 2, y: c.y - size.height / 2, width: size.width + 1, height: size.height),
+                               background: nil))
+            return
+        }
         let total = GraphGeometry.length(pts, curved: curved)
         var mid = target.map { GraphGeometry.nearest(on: pts, curved: curved, to: $0) }
             ?? GraphGeometry.along(pts, curved: curved, fromStart: true, distance: total / 2).0
